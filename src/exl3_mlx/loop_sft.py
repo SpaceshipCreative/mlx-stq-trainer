@@ -684,7 +684,7 @@ def row_objective(r, cfg):
     (start, </think> index, reasoning tokens) and the </think>-guard mask (targets inside a think block)."""
     ids, ls = r["input_ids"], int(r["loss_start"])
     n = len(ids) - ls
-    sup = r.get("kind", "sup") == "sup"
+    sup = (r.get("kind", "sup") == "sup") and (not bool(r.get("redi_only", False)))
     mask = r.get("loss_mask")
     if mask is None:
         ce_w = np.full(n, (1.0 / n) if sup else 0.0, np.float32)
