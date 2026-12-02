@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -1364,11 +1365,13 @@ def teacher_stats(model, h, pre, positions, *, k=128, extra_ids=(), target_ids=N
     return cat(idx), cat(lp), cat(ex), nll_np, ent_np
 
 
-def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chunk=32):
+def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chunk=None):
     """Loss and (d h, d pre) of one row's head: sum_t ce_w[t] * NLL_t over the supervised span (ids[loss_start:]) +
     kl['w'] * mean over kl['rel'] positions of the looped-Qwen sparse KL(teacher top-k || student) (with the tail mass,
     and optional per-token kl['token_w'] for selective entropy-weighted KL) + stop['w'] * mean over stop['mask']
     positions of relu(logp(stop_id) - teacher logp(stop_id))^2 (the v3 one-sided </think> guard)."""
+    if chunk is None:
+        chunk = int(os.environ.get("EXL3_HEAD_CHUNK", "32"))
     ids = [int(t) for t in ids]
     s = len(ids) - 1
     ls = int(loss_start)

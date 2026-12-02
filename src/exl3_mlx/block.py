@@ -486,9 +486,15 @@ def expert_slots(idx_np, n_exp):
 
 # ---------- the layer ----------
 class Layer:
-    def __init__(self, W: LayerWeights, scale: float, query_chunk=16, token_chunk=1024, expert_chunk=8,
+    def __init__(self, W: LayerWeights, scale: float, query_chunk=None, token_chunk=None, expert_chunk=None,
                  deterministic=True, keep_ffn_side=True, keep_attn_side=False, *,
                  strict_attn=True, tau=0.0, save_router_logits=False):
+        if query_chunk is None:
+            query_chunk = int(os.environ.get("EXL3_QUERY_CHUNK", "16"))
+        if token_chunk is None:
+            token_chunk = int(os.environ.get("EXL3_TOKEN_CHUNK", "1024"))
+        if expert_chunk is None:
+            expert_chunk = int(os.environ.get("EXL3_EXPERT_CHUNK", "8"))
         self.W, self.scale, self.qc, self.tc, self.ec = W, scale, query_chunk, token_chunk, expert_chunk
         self.deterministic = deterministic  # P1.6: atomics-free sparse-core window grads
         # keep the forward's (attn_pre, h_mid, xf, post2, comb2) for the backward instead of recomputing A1/core/A2/F1

@@ -13,6 +13,7 @@ with the low-position tie policy (stable argsort), invalid slots last, output SO
 from __future__ import annotations
 
 import math
+import os
 
 import mlx.core as mx
 import numpy as np
@@ -55,7 +56,9 @@ def _tile(q, window, compressed, selected, sink, start, window_size):
     return out, probs, all_probs[..., -1], keys, wi, valid
 
 
-def core_forward(q, window, compressed, selected, sink, window_size, query_chunk=16):
+def core_forward(q, window, compressed, selected, sink, window_size, query_chunk=None):
+    if query_chunk is None:
+        query_chunk = int(os.environ.get("EXL3_QUERY_CHUNK", "16"))
     outs = []
     for start in range(0, q.shape[0], query_chunk):
         end = min(start + query_chunk, q.shape[0])
