@@ -34,7 +34,9 @@ def parse_args(argv=None):
     ap.add_argument("--entries", required=True, help="boundary-20 entry root(s), comma-separated")
     ap.add_argument("--rows", action="append", required=True, help="rows.jsonl from tools/loop_data_build.py")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--core", default="24-31", help="inclusive core span inside 21-39")
+    ap.add_argument("--preset", default=None, choices=("12m", "41m", "53m"),
+                    help="R6 v2 architecture preset ('12m', '41m', '53m'); individual flags override preset defaults")
+    ap.add_argument("--core", default=None, help="inclusive core span inside 21-39 (default: 24-35 for preset, else 24-31)")
     ap.add_argument("--max-train-passes", type=int, default=3)
     ap.add_argument("--t2-prob", type=float, default=0.65)
     ap.add_argument("--ret-frac", type=float, default=0.25)
@@ -49,7 +51,35 @@ def parse_args(argv=None):
                     help="entry gates gs/gm train at lr * this; Adam caps a zero-init gate at sum(lr_t), so at 1x the "
                          "gate cannot pass ~0.017 in 300 steps (docs/LOOP_SFT.md)")
     ap.add_argument("--lora-lr", type=float, default=3e-5, help="core / coda LoRA")
+    ap.add_argument("--lora-b-lr-mult", type=float, default=1.0,
+                    help="LoRA+ LR multiplier on *.lora_b (1.0 = v1 default; 10.0 = R6 v2)")
+    ap.add_argument("--router-lr", type=float, default=0.0,
+                    help="> 0: dedicated LR for router_bias, IterAdaLN, mHC deltas, tau_lora_scale, halt")
     ap.add_argument("--wd", type=float, default=0.01)
+    ap.add_argument("--clip", type=float, default=1.0)
+    ap.add_argument("--gate-clip", type=float, default=0.0,
+                    help="> 0: dedicated grad clip for gate/norm/router/adaln group (0.5 in R6)")
+    ap.add_argument("--optimizer", default=None, choices=("lora_muon", "lora_plus"),
+                    help="optimizer (default: lora_muon for v2, lora_plus for v1)")
+    ap.add_argument("--muon-beta", type=float, default=0.95, help="Nesterov momentum beta for LoRA-Muon / Muon")
+    ap.add_argument("--famo", action="store_true", help="enable O(1) FAMO adaptive loss balancer")
+    ap.add_argument("--famo-lr", type=float, default=0.025)
+    ap.add_argument("--famo-gamma", type=float, default=1e-3)
+    ap.add_argument("--gora-probe-steps", type=int, default=0,
+                    help="> 0: run pre-step-0 GoRA gradient-sensitivity rank allocation before training")
+    ap.add_argument("--stage", default="sft", choices=("sft", "opdvr", "rltt_sapo"),
+                    help="training stage: sft | opdvr (cross-loop reverse-KL) | rltt_sapo (RLTT + SAPO + Dr.GRPO)")
+    ap.add_argument("--opdvr-lam", type=float, default=1.0)
+    ap.add_argument("--sapo-tau-pos", type=float, default=1.0)
+    ap.add_argument("--sapo-tau-neg", type=float, default=1.05)
+    ap.add_argument("--luffy-beta", type=float, default=0.0)
+    ap.add_argument("--lam-rld", type=float, default=0.0,
+                    help="> 0: Recurrent Loop Dynamics (RLD) soft floor/ceiling weight on inter-pass update ratio")
+    ap.add_argument("--rld-floor", type=float, default=0.05)
+    ap.add_argument("--rld-ceiling", type=float, default=0.50)
+    ap.add_argument("--lam-redi", type=float, default=0.0,
+                    help="> 0: REDI critical-token negative REINFORCE weight on error-masked failing traces")
+    ap.add_argument("--redi-clip", type=float, default=10.0)
     ap.add_argument("--lam-kl", type=float, default=0.2)
     ap.add_argument("--no-kl-on-all", action="store_true", help="KL only on retention rows (looped-Qwen v2 default)")
     ap.add_argument("--kl-window", type=int, default=256)
@@ -58,8 +88,79 @@ def parse_args(argv=None):
     ap.add_argument("--stop-ce-mask-below", type=int, default=0,
                     help="no CE on </think> of a thinking row with fewer reasoning tokens than this")
     ap.add_argument("--stop-id", type=int, default=THINK_END_ID)
-    ap.add_argument("--lora-rank", type=int, default=16)
-    ap.add_argument("--entry-rank", type=int, default=64)
+    ap.add_argument("--lora-rank", type=int, default=None)
+    ap.add_argument("--lora-ranks", default=None,
+                    help="per-layer LoRA ranks, e.g. '24-31:8,32-39:24' (overrides --lora-rank on listed layers)")
+    ap.add_argument("--targets", default=None,
+                    help="comma-separated LoRA target subset, e.g. 'wq_a,wkv,wo_b,shexp_w1,shexp_w3'")
+    ap.add_argument("--entry-rank", type=int, default=None)
+    ap.add_argument("--loop-version", type=int, default=None, choices=(1, 2),
+                    help="1 = v1 tanh WorkspaceEntry; 2 = R6 sushi-dsv41-loop-v2 RLT WorkspaceEntryV2")
+    ap.add_argument("--entry-gate-mode", default=None, choices=("tanh", "rlt"),
+                    help="override entry gate mode (default: rlt for v2, tanh for v1)")
+    ap.add_argument("--entry-gs-bias", type=float, default=LP.DEFAULT_RLT_GS_BIAS,
+                    help="RLT sigmoid bias on gs (default -3.0)")
+    ap.add_argument("--sinkhorn-iters", type=int, default=LP.DEFAULT_SINKHORN_ITERS,
+                    help="Birkhoff Sinkhorn-Knopp iterations on h_loop (default 10)")
+    ap.add_argument("--entry-swiglu", action="store_true", default=None,
+                    help="enable SwiGLU mixer (entry.p{q}.a_up) in WorkspaceEntryV2")
+    ap.add_argument("--entry-ortho-inj", action="store_true", default=None,
+                    help="enable orthogonal state injection (s_orth, unit anchor) in WorkspaceEntryV2")
+    ap.add_argument("--bora-blocks", type=int, default=None,
+                    help="> 1: enable BoRA block-diagonal mixing (bora_sigma [b, b, r]) on stem LoRA sites")
+    ap.add_argument("--pass-split-b", action="store_true", default=None,
+                    help="enable pass-split B_p (HydraLoRA) on core stem LoRA/BoRA sites")
+    ap.add_argument("--router-pass-split-b", action="store_true", default=None,
+                    help="enable pass-split B_p on core MoE router_lora")
+    ap.add_argument("--loop-mlp-dim", type=int, default=None,
+                    help="> 0: enable Pass-1+ LoopSwiGLU side-branch (blocks.{L}.loop_mlp.*) on core layers")
+    ap.add_argument("--use-q-temp", action="store_true", default=None,
+                    help="enable per-pass Q-temperature (blocks.{L}.attn.p{q}.q_temp) on core layers")
+    ap.add_argument("--use-layerscale-p", action="store_true", default=None,
+                    help="enable per-pass LayerScale_p (blocks.{L}.p{q}.layerscale) on core layers")
+    ap.add_argument("--router-bias", action="store_true", default=None,
+                    help="enable zero-init MoE router bias adaptation on core & coda")
+    ap.add_argument("--shared-router-bias", action="store_true",
+                    help="share one router_bias across core passes instead of per-pass p{q}.router_bias")
+    ap.add_argument("--router-lora-rank", type=int, default=None,
+                    help="> 0: enable core MoE router LoRA (blocks.{L}.ffn.gate.lora_{a,b})")
+    ap.add_argument("--router-lora-scale", type=float, default=1.0)
+    ap.add_argument("--iter-adaln", action="store_true", default=None,
+                    help="enable multiplicative IterAdaLN delta_weight on attn_norm and ffn_norm")
+    ap.add_argument("--mhc-deltas", action="store_true", default=None,
+                    help="enable per-layer mHC base/scale deltas")
+    ap.add_argument("--indexer-lora-rank", type=int, default=None,
+                    help="> 0: enable indexer.weights_proj LoRA on core index-source layers")
+    ap.add_argument("--tau-lora-scale", action="store_true", default=None,
+                    help="enable core horizon scale blocks.{L}.tau_lora_scale [2]")
+    ap.add_argument("--halt-probe", action="store_true", default=None,
+                    help="enable joint HaltProbe (halt.proj_w [D,1] + halt.proj_b [1])")
+    ap.add_argument("--deep-sup-weights", default="",
+                    help="comma-separated progressive deep supervision weights, e.g. '0.25,0.75' for T=3")
+    ap.add_argument("--diff-ce-gamma", type=float, default=0.0,
+                    help="> 0: Pass-0 difficulty-weighted CE (1 + gamma * clip(nll_0, 0, 4), normalized to mean 1)")
+    ap.add_argument("--sel-kl-high-ent-mult", type=float, default=1.0,
+                    help="< 1.0: selective entropy-weighted KL multiplier on high-entropy tokens (0.1 in R6)")
+    ap.add_argument("--sel-kl-ent-thresh", type=float, default=1.0,
+                    help="teacher entropy threshold (nats) separating low-entropy from high-entropy KL tokens")
+    ap.add_argument("--lam-router-div", type=float, default=0.0,
+                    help="> 0: cross-pass routing complementarity regularizer weight (0.02 in R6)")
+    ap.add_argument("--router-div-target", type=float, default=0.25,
+                    help="cosine overlap target below which router divergence penalty is zero")
+    ap.add_argument("--lam-halt", type=float, default=0.0,
+                    help="> 0: joint HaltProbe BCE loss weight (0.1 in R6)")
+    ap.add_argument("--halt-margin", type=float, default=0.05,
+                    help="NLL reduction threshold (nll_0 - nll_T > margin) defining positive HaltProbe targets")
+    ap.add_argument("--s0-jitter-prob", type=float, default=0.0,
+                    help="probability of injecting relative RMS Gaussian jitter into s_0 before Pass 1 (0.25 in R6)")
+    ap.add_argument("--s0-jitter-std", type=float, default=0.015,
+                    help="relative RMS std of stochastic s_0 activation jitter")
+    ap.add_argument("--ema-decay", type=float, default=0.0,
+                    help="> 0: track EMA weights saved to ckpt/step-N/loop_ema (0.985 in R6)")
+    ap.add_argument("--independent-cursors", action="store_true",
+                    help="advance sup and ret row cursors independently without skipping")
+    ap.add_argument("--depth-curriculum", default="",
+                    help="staged depth curriculum ('r6' or '0:2=0.5,3=0.5;150:2=0.25,3=0.75;600:2=0.2,3=0.65,4=0.15')")
     ap.add_argument("--scale", type=float, default=2.0, help="LoRA alpha / rank")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--control", action="store_true",
@@ -106,6 +207,65 @@ def load_rows(paths, idx):
     return rows, missing
 
 
+def build_spec_from_args(a):
+    """Build LoopSpec from CLI args, expanding --preset defaults and applying any explicit overrides."""
+    core_str = a.core if a.core is not None else ("24-35" if a.preset is not None else "24-31")
+    lo, hi = (int(x) for x in core_str.split("-"))
+    kw = LP.preset_spec_kwargs(a.preset) if a.preset is not None else {
+        "loop_version": 1,
+        "entry_rank": 64,
+        "lora_rank": 16,
+        "router_bias": False,
+        "per_pass_router_bias": True,
+        "router_lora_rank": 0,
+        "iter_adaln": False,
+        "mhc_deltas": False,
+        "indexer_lora_rank": 0,
+        "tau_lora_scale": False,
+        "halt_probe": False,
+        "entry_swiglu": False,
+        "entry_ortho_inj": False,
+        "bora_blocks": 1,
+        "pass_split_b": False,
+        "router_pass_split_b": False,
+        "loop_mlp_dim": 0,
+        "use_q_temp": False,
+        "use_layerscale_p": False,
+    }
+    overrides = {
+        "entry_rank": a.entry_rank,
+        "lora_rank": a.lora_rank,
+        "loop_version": a.loop_version,
+        "entry_gate_mode": a.entry_gate_mode,
+        "targets": a.targets,
+        "lora_ranks": a.lora_ranks,
+        "router_bias": a.router_bias,
+        "router_lora_rank": a.router_lora_rank,
+        "iter_adaln": a.iter_adaln,
+        "mhc_deltas": a.mhc_deltas,
+        "indexer_lora_rank": a.indexer_lora_rank,
+        "tau_lora_scale": a.tau_lora_scale,
+        "halt_probe": a.halt_probe,
+        "entry_swiglu": a.entry_swiglu,
+        "entry_ortho_inj": a.entry_ortho_inj,
+        "bora_blocks": a.bora_blocks,
+        "pass_split_b": a.pass_split_b,
+        "router_pass_split_b": a.router_pass_split_b,
+        "loop_mlp_dim": a.loop_mlp_dim,
+        "use_q_temp": a.use_q_temp,
+        "use_layerscale_p": a.use_layerscale_p,
+    }
+    for k, v in overrides.items():
+        if v is not None:
+            kw[k] = v
+    if a.shared_router_bias:
+        kw["per_pass_router_bias"] = False
+    kw["entry_gs_bias"] = a.entry_gs_bias
+    kw["sinkhorn_iters"] = a.sinkhorn_iters
+    kw["router_lora_scale"] = a.router_lora_scale
+    return LP.LoopSpec(lo, hi + 1, passes=a.max_train_passes, lora_mode="stem", seed=a.seed + 4242, **kw)
+
+
 def main(argv=None):
     a = parse_args(argv)
     out = Path(a.out)
@@ -125,9 +285,7 @@ def main(argv=None):
         if why:
             raise SystemExit(f"power preflight refuses: {why}")
     mx.set_cache_limit(int(a.mlx_cache_limit_gb) << 30)
-    lo, hi = (int(x) for x in a.core.split("-"))
-    spec = LP.LoopSpec(lo, hi + 1, passes=a.max_train_passes, lora_mode="stem", entry_rank=a.entry_rank,
-                       seed=a.seed + 4242, lora_rank=a.lora_rank)
+    spec = build_spec_from_args(a)
     t0 = time.perf_counter()
     import loop_decontam
     unclean = [why for why in (loop_decontam.check_receipt(p) for p in a.rows) if why]
@@ -142,13 +300,41 @@ def main(argv=None):
     ret = [r for r in rows if r.get("kind") == "ret"]
     val, sup = sup[:a.val_rows], sup[a.val_rows:]
     model = S_model(a, spec)
-    cfg = S.SFTConfig(steps=a.steps, rows_per_step=a.rows_per_step, rows_per_pass=a.rows_per_pass,
-                      pass_tokens=a.pass_tokens,
-                      max_train_passes=a.max_train_passes, t2_prob=a.t2_prob, ret_frac=a.ret_frac, lr=a.lr,
-                      gate_lr_mult=a.gate_lr_mult,
-                      lora_lr=a.lora_lr, wd=a.wd, lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all,
-                      kl_window=a.kl_window, kl_topk=a.kl_topk, lam_stop=a.lam_stop,
-                      stop_ce_mask_below=a.stop_ce_mask_below, scale=a.scale, seed=a.seed, control=a.control)
+    if a.gora_probe_steps > 0 and not a.resume:
+        gora_ranks, gora_scores = S.gora_allocate_ranks(
+            model, sup[:max(1, a.gora_probe_steps)],
+            probe_steps=a.gora_probe_steps, scale=a.scale,
+        )
+        spec_d = spec.to_json()
+        spec_d["lora_ranks"] = gora_ranks
+        spec = LP.LoopSpec.from_json(spec_d)
+        model._init_loop(spec)
+        model.set_loop(model.new_loop())
+        log({"event": "gora", "ranks": gora_ranks, "scores": gora_scores})
+    opt_name = a.optimizer if a.optimizer is not None else ("lora_muon" if spec.is_v2 else "lora_plus")
+    cfg = S.SFTConfig(
+        steps=a.steps, rows_per_step=a.rows_per_step, rows_per_pass=a.rows_per_pass,
+        pass_tokens=a.pass_tokens, max_train_passes=a.max_train_passes, t2_prob=a.t2_prob,
+        ret_frac=a.ret_frac, lr=a.lr, gate_lr_mult=a.gate_lr_mult,
+        lora_lr=a.lora_lr, lora_b_lr_mult=a.lora_b_lr_mult, router_lr=a.router_lr,
+        wd=a.wd, clip=a.clip, gate_clip=a.gate_clip,
+        lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all, kl_window=a.kl_window, kl_topk=a.kl_topk,
+        lam_stop=a.lam_stop, stop_ce_mask_below=a.stop_ce_mask_below, scale=a.scale, seed=a.seed,
+        control=a.control, deep_sup_weights=a.deep_sup_weights, diff_ce_gamma=a.diff_ce_gamma,
+        sel_kl_high_ent_mult=a.sel_kl_high_ent_mult, sel_kl_ent_thresh=a.sel_kl_ent_thresh,
+        lam_router_div=a.lam_router_div, router_div_target=a.router_div_target,
+        lam_halt=a.lam_halt, halt_margin=a.halt_margin,
+        s0_jitter_prob=a.s0_jitter_prob, s0_jitter_std=a.s0_jitter_std,
+        ema_decay=a.ema_decay, independent_cursors=a.independent_cursors,
+        depth_curriculum=a.depth_curriculum,
+        optimizer=opt_name, muon_beta=a.muon_beta,
+        famo=a.famo, famo_lr=a.famo_lr, famo_gamma=a.famo_gamma,
+        lam_rld=a.lam_rld, rld_floor=a.rld_floor, rld_ceiling=a.rld_ceiling,
+        lam_redi=a.lam_redi, redi_clip=a.redi_clip,
+        stage=a.stage, opdvr_lam=a.opdvr_lam,
+        sapo_tau_pos=a.sapo_tau_pos, sapo_tau_neg=a.sapo_tau_neg,
+        luffy_beta=a.luffy_beta, gora_probe_steps=a.gora_probe_steps,
+    )
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
     if a.resume:
         tr.load(a.resume)

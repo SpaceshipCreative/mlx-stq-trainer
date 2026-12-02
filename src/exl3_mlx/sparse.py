@@ -188,7 +188,8 @@ def select_index_scores(scores, visible, *, topk, block_size=8, candidates=None)
     return mx.where(chosen < entries, chosen, -1).astype(mx.int32)
 
 
-def indexer_query_weights(x, qr, iq_b_linear, weights_proj, config, start=0):
+def indexer_query_weights(x, qr, iq_b_linear, weights_proj, config, start=0, *,
+                          weights_proj_lora=None, lora_scale=0.0):
     """fp4_e8m0 roped index queries [S, H, Dh] (dtype of the wq_b output) and fp32 head weights [S, H].
     weights_proj is a bf16 dense frozen matmul whose output is rounded to x.dtype BEFORE widening (the spec's
     MXFP8Linear-unquantized `x @ W^T` returning x.dtype, then .to(float32))."""
@@ -197,7 +198,12 @@ def indexer_query_weights(x, qr, iq_b_linear, weights_proj, config, start=0):
     query = iq_b_linear(mx.stop_gradient(qr)).reshape(s, heads, dim)
     query = rope(query, config, start=start, compressed=True)
     query = quantize_activation(query, "fp4_e8m0")
-    w = (mx.stop_gradient(x).astype(mx.float32) @ weights_proj.astype(mx.float32).T).astype(x.dtype).astype(mx.float32)
+    xf = mx.stop_gradient(x).astype(mx.float32)
+    w_f32 = xf @ weights_proj.astype(mx.float32).T
+    if weights_proj_lora is not None:
+        ia, ib = weights_proj_lora
+        w_f32 = w_f32 + float(lora_scale) * ((xf @ ia.astype(mx.float32)) @ ib.astype(mx.float32))
+    w = w_f32.astype(x.dtype).astype(mx.float32)
     return query, w
 
 

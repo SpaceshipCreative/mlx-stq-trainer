@@ -58,10 +58,13 @@ class SFTConfig:
     lr: float = 1e-4
     gate_lr_mult: float = 20.0  # entry gates gs / gm train at lr * gate_lr_mult (see the module doc)
     lora_lr: float = 3e-5
+    lora_b_lr_mult: float = 1.0  # LoRA+ multiplier on *.lora_b (1.0 = v1 default; 10.0 = R6 v2)
+    router_lr: float = 0.0  # > 0: dedicated lr for router_bias / IterAdaLN / mHC deltas / tau_lora_scale / halt
     wd: float = 0.01
     warmup_frac: float = 0.05
     min_lr_ratio: float = 0.1
     clip: float = 1.0
+    gate_clip: float = 0.0  # > 0: dedicated grad clip for gate/norm/router/adaln group (0.5 in R6)
     lam_kl: float = 0.2
     kl_on_all: bool = True
     kl_window: int = 256
@@ -71,6 +74,526 @@ class SFTConfig:
     scale: float = 2.0
     seed: int = 0
     control: bool = False  # the matched no-loop control: same core + coda LoRA, same data, trained at T = 1
+    # R6 (v2) potency upgrades (all default OFF -> 100% v1 backwards-compatible)
+    deep_sup_weights: tuple[float, ...] = ()
+    diff_ce_gamma: float = 0.0
+    sel_kl_high_ent_mult: float = 1.0
+    sel_kl_ent_thresh: float = 1.0
+    lam_router_div: float = 0.0
+    router_div_target: float = 0.25
+    lam_halt: float = 0.0
+    halt_margin: float = 0.05
+    s0_jitter_prob: float = 0.0
+    s0_jitter_std: float = 0.015
+    ema_decay: float = 0.0
+    independent_cursors: bool = False
+    depth_curriculum: str = ""
+    # R6-53M 2025-2026 training upgrades (all default to v1/12m-compatible values)
+    optimizer: str = "lora_plus"  # lora_plus | lora_muon
+    muon_beta: float = 0.95
+    famo: bool = False
+    famo_lr: float = 0.025
+    famo_gamma: float = 1e-3
+    lam_rld: float = 0.0
+    rld_floor: float = 0.05
+    rld_ceiling: float = 0.50
+    lam_redi: float = 0.0
+    redi_clip: float = 10.0
+    stage: str = "sft"  # sft | opdvr | rltt_sapo
+    opdvr_lam: float = 1.0
+    sapo_tau_pos: float = 1.0
+    sapo_tau_neg: float = 1.05
+    luffy_beta: float = 0.0
+    gora_probe_steps: int = 0
+
+    def __post_init__(self):
+        self.deep_sup_weights = parse_deep_sup_weights(self.deep_sup_weights)
+        if self.optimizer not in ("lora_plus", "lora_muon"):
+            raise ValueError(f"optimizer {self.optimizer!r}: one of ('lora_plus', 'lora_muon')")
+        if self.stage not in ("sft", "opdvr", "rltt_sapo"):
+            raise ValueError(f"stage {self.stage!r}: one of ('sft', 'opdvr', 'rltt_sapo')")
+
+
+FAMO_TASKS = ("ce_t2", "ce_t3", "kl", "redi", "stop", "router_div", "halt", "rld")
+
+
+class FAMO:
+    """O(1) Fast Adaptive Multitask Optimization (FAMO) loss balancer over active loss terms."""
+
+    def __init__(self, tasks=FAMO_TASKS, *, lr: float = 0.025, gamma: float = 1e-3,
+                 min_mult: float = 0.25, max_mult: float = 3.0, eps: float = 1e-8):
+        self.tasks = tuple(tasks)
+        self.index = {t: i for i, t in enumerate(self.tasks)}
+        self.logits = np.zeros((len(self.tasks),), dtype=np.float64)
+        self.min_losses = np.zeros((len(self.tasks),), dtype=np.float64)
+        self.prev_losses: dict[str, float] = {}
+        self.lr = float(lr)
+        self.gamma = float(gamma)
+        self.min_mult = float(min_mult)
+        self.max_mult = float(max_mult)
+        self.eps = float(eps)
+
+    def weights(self, active=None) -> dict[str, float]:
+        names = [t for t in (self.tasks if active is None else active) if t in self.index]
+        if not names:
+            return {}
+        idx = np.asarray([self.index[t] for t in names], dtype=np.int64)
+        z = self.logits[idx]
+        z = z - np.max(z)
+        p = np.exp(z)
+        p = p / np.sum(p)
+        mults = np.clip(p * float(len(names)), self.min_mult, self.max_mult)
+        return {t: float(m) for t, m in zip(names, mults)}
+
+    def update(self, curr_losses: dict[str, float]) -> dict[str, float]:
+        active = [t for t, v in curr_losses.items()
+                  if t in self.index and v is not None and math.isfinite(float(v)) and float(v) >= 0.0]
+        both = [t for t in active if t in self.prev_losses]
+        if len(both) >= 2:
+            idx = np.asarray([self.index[t] for t in both], dtype=np.int64)
+            z = self.logits[idx]
+            z = z - np.max(z)
+            p = np.exp(z)
+            p = p / np.sum(p)
+            prev_v = np.asarray([self.prev_losses[t] for t in both], dtype=np.float64)
+            curr_v = np.asarray([float(curr_losses[t]) for t in both], dtype=np.float64)
+            min_v = self.min_losses[idx]
+            delta = np.log(np.maximum(prev_v - min_v, self.eps)) - np.log(np.maximum(curr_v - min_v, self.eps))
+            d_logits = p * (delta - float(np.sum(p * delta)))
+            self.logits[idx] = self.logits[idx] - self.lr * (d_logits + self.gamma * self.logits[idx])
+            self.logits[idx] = np.clip(self.logits[idx], -5.0, 5.0)
+        for t in active:
+            v = float(curr_losses[t])
+            self.prev_losses[t] = v
+            i = self.index[t]
+            if self.min_losses[i] == 0.0 or 0.9 * v < self.min_losses[i]:
+                self.min_losses[i] = max(0.0, 0.9 * v) if v > 0.0 else 0.0
+        return self.weights(active)
+
+    def state_dict(self) -> dict:
+        return {
+            "tasks": list(self.tasks),
+            "logits": self.logits.tolist(),
+            "min_losses": self.min_losses.tolist(),
+            "prev_losses": {k: float(v) for k, v in self.prev_losses.items()},
+            "lr": self.lr,
+            "gamma": self.gamma,
+            "min_mult": self.min_mult,
+            "max_mult": self.max_mult,
+        }
+
+    def load_state_dict(self, d: dict) -> None:
+        if tuple(d.get("tasks", ())) != self.tasks:
+            raise ValueError(f"FAMO tasks mismatch: {d.get('tasks')} != {self.tasks}")
+        self.logits = np.asarray(d["logits"], dtype=np.float64)
+        self.min_losses = np.asarray(d["min_losses"], dtype=np.float64)
+        self.prev_losses = {str(k): float(v) for k, v in (d.get("prev_losses") or {}).items()}
+
+
+def redi_token_loss(logits, target_ids, error_mask, *, clip_nll: float = 10.0):
+    """Differentiable asymmetric negative REINFORCE / bounded unlikelihood loss on failing-trace error tokens.
+    Strictly >= 0, vanishes smoothly as p(wrong_tok) -> 0, and bounded above by clip_nll."""
+    lg = logits.astype(mx.float32)
+    lse = mx.logsumexp(lg, axis=-1)
+    lp = mx.take_along_axis(lg, target_ids[:, None], axis=-1)[:, 0] - lse
+    max_p = 1.0 - math.exp(-max(1.0, float(clip_nll)))
+    p_wrong = mx.minimum(mx.exp(lp), float(max_p))
+    per_tok = -mx.log(mx.maximum(1.0 - p_wrong, 1e-7))
+    m = error_mask.astype(mx.float32)
+    denom = mx.maximum(mx.sum(m), 1.0)
+    return mx.sum(per_tok * m) / denom
+
+
+def redi_critical_token_loss(model, h, pre, ids, loss_start, error_mask, *, weight: float = 1.0,
+                             clip_nll: float = 10.0, chunk: int = 32):
+    """Head-level REDI negative REINFORCE loss and exact (dh, dpre) on error-masked tokens."""
+    ids = [int(t) for t in ids]
+    s = len(ids) - 1
+    ls = int(loss_start)
+    n = s - ls + 1
+    em = np.asarray(error_mask, np.float32)
+    if em.shape[0] == len(ids):
+        em = em[ls:]
+    if em.shape[0] != n:
+        raise ValueError(f"REDI error_mask length {em.shape[0]} != target span {n} (or ids len {len(ids)})")
+    active_sum = float(np.sum(em))
+    if active_sum <= 0.0 or float(weight) <= 0.0:
+        return mx.zeros_like(h), mx.zeros_like(pre), {"redi_mean": 0.0, "redi_tokens": 0.0}
+    hidden = LP.final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])
+    rows = hidden[ls - 1:s]
+    tgt = np.asarray(ids[ls:], np.int32)
+    parts, tot_loss = [], 0.0
+    for c0 in range(0, n, chunk):
+        c1 = min(n, c0 + chunk)
+        x = rows[c0:c1]
+        t_c = mx.array(tgt[c0:c1])
+        m_c = mx.array(em[c0:c1])
+
+        def _f(xx, t_c=t_c, m_c=m_c):
+            lg = LP._logits(xx, model.head)
+            lse = mx.logsumexp(lg, axis=-1)
+            lp = mx.take_along_axis(lg, t_c[:, None], axis=-1)[:, 0] - lse
+            max_p = 1.0 - math.exp(-max(1.0, float(clip_nll)))
+            p_wrong = mx.minimum(mx.exp(lp), float(max_p))
+            per_tok = -mx.log(mx.maximum(1.0 - p_wrong, 1e-7))
+            return mx.sum(per_tok * m_c) / float(active_sum)
+
+        (lv,), (dx,) = mx.vjp(_f, [x], [mx.array(float(weight), dtype=mx.float32)])
+        mx.eval(lv, dx)
+        parts.append(dx)
+        tot_loss += float(lv.item())
+    drows = mx.concatenate(parts, axis=0).astype(hidden.dtype)
+    dhidden = mx.concatenate([mx.zeros((ls - 1, *hidden.shape[1:]), dtype=hidden.dtype), drows], axis=0)
+    _, (dh, dpre) = mx.vjp(lambda a, b: LP.final_collapse(a, b, model.norm, model.cfg["rms_norm_eps"]),
+                           [h, pre], [dhidden])
+    mx.eval(dh, dpre)
+    return dh, dpre, {"redi_mean": tot_loss, "redi_tokens": active_sum}
+
+
+def opdvr_cross_loop_loss(model, h, pre, ids, loss_start, *, teacher_idx, teacher_lp, rel=None,
+                          token_w=None, weight: float = 1.0, chunk: int = 32):
+    """ReLU-gated per-token reverse-KL against sparse top-K T=3 / LoopCD teacher logprobs (Stage: OPDVR).
+    Returns (dh, dpre, info)."""
+    ids = [int(t) for t in ids]
+    s = len(ids) - 1
+    ls = int(loss_start)
+    n = s - ls + 1
+    rel_arr = np.arange(n, dtype=np.int64) if rel is None else np.asarray(rel, dtype=np.int64)
+    if len(rel_arr) == 0 or float(weight) <= 0.0:
+        return mx.zeros_like(h), mx.zeros_like(pre), {"opdvr_mean": 0.0, "n": len(rel_arr)}
+    pos_map = {int(p): j for j, p in enumerate(rel_arr)}
+    t_idx = teacher_idx if isinstance(teacher_idx, mx.array) else mx.array(np.asarray(teacher_idx, np.int32))
+    t_lp = teacher_lp if isinstance(teacher_lp, mx.array) else mx.array(np.asarray(teacher_lp, np.float32))
+    tw = None if token_w is None else (token_w if isinstance(token_w, mx.array) else mx.array(np.asarray(token_w, np.float32)))
+    denom = float(mx.sum(tw).item()) if tw is not None else float(len(rel_arr))
+    denom = max(1.0, denom)
+    hidden = LP.final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])
+    rows = hidden[ls - 1:s]
+    parts, tot_rkl = [], 0.0
+    for c0 in range(0, n, chunk):
+        c1 = min(n, c0 + chunk)
+        x = rows[c0:c1]
+        jj = [pos_map[p] for p in range(c0, c1) if p in pos_map]
+        if not jj:
+            parts.append(mx.zeros_like(x))
+            continue
+        rr = mx.array([p - c0 for p in range(c0, c1) if p in pos_map], dtype=mx.int32)
+        j_idx = mx.array(jj, dtype=mx.int32)
+
+        def _f(xx, rr=rr, j_idx=j_idx):
+            lg = LP._logits(xx, model.head)
+            lse = mx.logsumexp(lg, axis=-1, keepdims=True)
+            idx_c = t_idx[j_idx]
+            lp_t = t_lp[j_idx].astype(mx.float32)
+            lp_s = mx.take_along_axis(lg[rr], idx_c, axis=-1) - lse[rr]
+            q_top = mx.exp(lp_s)
+            rkl_top = mx.sum(q_top * (lp_s - lp_t), axis=-1)
+            q_tail = mx.maximum(1.0 - mx.minimum(mx.sum(q_top, axis=-1), 1.0 - 1e-7), 1e-7)
+            p_tail = mx.maximum(1.0 - mx.minimum(mx.sum(mx.exp(lp_t), axis=-1), 1.0 - 1e-7), 1e-7)
+            rkl_tail = q_tail * (mx.log(q_tail) - mx.log(p_tail))
+            per_tok = mx.maximum(rkl_top + rkl_tail, 0.0)
+            if tw is not None:
+                per_tok = per_tok * tw[j_idx]
+            return mx.sum(per_tok) / float(denom)
+
+        (lv,), (dx,) = mx.vjp(_f, [x], [mx.array(float(weight), dtype=mx.float32)])
+        mx.eval(lv, dx)
+        parts.append(dx)
+        tot_rkl += float(lv.item())
+    drows = mx.concatenate(parts, axis=0).astype(hidden.dtype)
+    dhidden = mx.concatenate([mx.zeros((ls - 1, *hidden.shape[1:]), dtype=hidden.dtype), drows], axis=0)
+    _, (dh, dpre) = mx.vjp(lambda a, b: LP.final_collapse(a, b, model.norm, model.cfg["rms_norm_eps"]),
+                           [h, pre], [dhidden])
+    mx.eval(dh, dpre)
+    return dh, dpre, {"opdvr_mean": tot_rkl, "n": len(rel_arr)}
+
+
+def counterfactual_depth_advantages(rewards_loop, rewards_t1_mean, *, group_ids=None):
+    """Dr.GRPO counterfactual depth-lift advantages: R_eff = R(T>=2) - R_bar(T=1), centered per group WITHOUT std
+    division (eliminating difficulty/length bias)."""
+    rl = np.asarray(rewards_loop, dtype=np.float64)
+    rt1 = np.asarray(rewards_t1_mean, dtype=np.float64)
+    r_eff = rl - rt1
+    if group_ids is None:
+        return (r_eff - np.mean(r_eff)).astype(np.float32) if len(r_eff) > 1 else r_eff.astype(np.float32)
+    adv = np.zeros_like(r_eff, dtype=np.float64)
+    gids = list(group_ids)
+    for g in set(gids):
+        idx = [i for i, x in enumerate(gids) if x == g]
+        if len(idx) > 1:
+            mu = float(np.mean(r_eff[idx]))
+            adv[idx] = r_eff[idx] - mu
+        else:
+            adv[idx] = r_eff[idx]
+    return adv.astype(np.float32)
+
+
+def sapo_gate(log_ratio, advantage: float, *, tau_pos: float = 1.0, tau_neg: float = 1.05,
+              luffy_beta: float = 0.0, off_policy: bool = False):
+    """SAPO asymmetric smooth sigmoid gate with optional LUFFY off-policy ratio shaping.
+    At rho = 1, d/drho [(4/tau) * sigmoid(tau * (rho - 1))] = 1.0."""
+    rho = mx.exp(mx.clip(log_ratio.astype(mx.float32), -20.0, 20.0))
+    if off_policy and float(luffy_beta) > 0.0:
+        b = float(luffy_beta)
+        rho = (1.0 + b) * rho / (rho + b)
+    tau = float(tau_pos) if float(advantage) >= 0.0 else float(tau_neg)
+    return (4.0 / tau) * mx.sigmoid(tau * (rho - 1.0))
+
+
+def rltt_sapo_loss(model, h, pre, ids, loss_start, *, old_logp, advantage: float, mask=None,
+                   tau_pos: float = 1.0, tau_neg: float = 1.05, luffy_beta: float = 0.0,
+                   off_policy: bool = False, dr_grpo_norm_len: float | None = None,
+                   weight: float = 1.0, chunk: int = 32):
+    """RLTT + SAPO + Dr.GRPO + LUFFY head loss and exact (dh, dpre)."""
+    ids = [int(t) for t in ids]
+    s = len(ids) - 1
+    ls = int(loss_start)
+    n = s - ls + 1
+    olp = np.asarray(old_logp, dtype=np.float32)
+    if olp.shape[0] != n:
+        raise ValueError(f"old_logp length {olp.shape[0]} != target span {n}")
+    m_arr = np.ones((n,), dtype=np.float32) if mask is None else np.asarray(mask, dtype=np.float32)
+    if m_arr.shape[0] == len(ids):
+        m_arr = m_arr[ls:]
+    denom = float(dr_grpo_norm_len) if dr_grpo_norm_len is not None else max(1.0, float(np.sum(m_arr)))
+    if float(np.sum(m_arr)) <= 0.0 or float(weight) == 0.0 or float(advantage) == 0.0:
+        return mx.zeros_like(h), mx.zeros_like(pre), {"rltt_sapo": 0.0, "advantage": float(advantage)}
+    hidden = LP.final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])
+    rows = hidden[ls - 1:s]
+    tgt = np.asarray(ids[ls:], np.int32)
+    adv_f = float(advantage)
+    parts, tot_loss = [], 0.0
+    for c0 in range(0, n, chunk):
+        c1 = min(n, c0 + chunk)
+        x = rows[c0:c1]
+        t_c = mx.array(tgt[c0:c1])
+        o_c = mx.array(olp[c0:c1])
+        m_c = mx.array(m_arr[c0:c1])
+
+        def _f(xx, t_c=t_c, o_c=o_c, m_c=m_c):
+            lg = LP._logits(xx, model.head)
+            lse = mx.logsumexp(lg, axis=-1)
+            lp = mx.take_along_axis(lg, t_c[:, None], axis=-1)[:, 0] - lse
+            gate = sapo_gate(lp - o_c, adv_f, tau_pos=tau_pos, tau_neg=tau_neg,
+                             luffy_beta=luffy_beta, off_policy=off_policy)
+            return -mx.sum(adv_f * gate * m_c) / float(denom)
+
+        (lv,), (dx,) = mx.vjp(_f, [x], [mx.array(float(weight), dtype=mx.float32)])
+        mx.eval(lv, dx)
+        parts.append(dx)
+        tot_loss += float(lv.item())
+    drows = mx.concatenate(parts, axis=0).astype(hidden.dtype)
+    dhidden = mx.concatenate([mx.zeros((ls - 1, *hidden.shape[1:]), dtype=hidden.dtype), drows], axis=0)
+    _, (dh, dpre) = mx.vjp(lambda a, b: LP.final_collapse(a, b, model.norm, model.cfg["rms_norm_eps"]),
+                           [h, pre], [dhidden])
+    mx.eval(dh, dpre)
+    return dh, dpre, {"rltt_sapo": tot_loss, "advantage": adv_f}
+
+
+def _layer_lora_params_per_rank(weights, L, sites, *, is_core, pass_split_b, bora_blocks, passes):
+    """Exact number of stem LoRA/BoRA parameters per unit rank on layer L."""
+    W = weights[L]
+    n_b = (int(passes) - 1) if (is_core and pass_split_b) else 1
+    b_blk = int(bora_blocks)
+    sig_per_r = (b_blk * b_blk * n_b) if b_blk > 1 else 0
+    total = 0
+    for s in sites:
+        if s == "wo_a":
+            din, dout = W.wo_a[0].m.shape
+            total += len(W.wo_a) * (din + dout)
+        else:
+            din, dout = getattr(W, s).m.shape
+            total += din + n_b * dout + sig_per_r
+    return total
+
+
+def gora_allocate_ranks(model, rows, *, probe_steps: int = 4, scale: float = 2.0,
+                        min_rank: int = 4, max_rank: int = 64, rank_step: int = 4,
+                        budget_params: int | None = None, alpha: float = 0.5,
+                        depth: int | None = None):
+    """Pre-step-0 GoRA gradient-sensitivity rank allocator.
+    Runs `probe_steps` forward+backward probes over `rows`, scores each adapted core+coda layer by Frobenius
+    gradient sensitivity ||dL/dB||_F, and allocates per-layer ranks in [min_rank, max_rank] (multiples of
+    `rank_step`) under a fixed stem-LoRA parameter budget. Returns (ranks_dict, scores_dict)."""
+    if not rows:
+        raise ValueError("gora_allocate_ranks requires at least one probe row")
+    spec = model.spec
+    adapted = tuple(model.core) + tuple(model.coda)
+    sites = spec.effective_targets
+    cost_per_r = {
+        L: _layer_lora_params_per_rank(
+            model.weights, L, sites,
+            is_core=(L in model.core), pass_split_b=spec.pass_split_b,
+            bora_blocks=spec.bora_blocks, passes=spec.passes,
+        )
+        for L in adapted
+    }
+    if budget_params is None:
+        budget_params = sum(cost_per_r[L] * spec.rank_for_layer(L) for L in adapted)
+
+    keep_loop, keep_passes = model.loop, model.passes
+    probe_loop = model.new_loop() if keep_loop is None else keep_loop
+    none = {L: {} for L in model.layers}
+    scores = {L: 0.0 for L in adapted}
+    try:
+        model.set_loop(probe_loop)
+        model.passes = int(depth) if depth is not None else int(spec.passes)
+        n_steps = max(1, int(probe_steps))
+        for step_i in range(n_steps):
+            r = rows[step_i % len(rows)]
+            ids, ls = r["input_ids"], int(r["loss_start"])
+            n_tok = len(ids) - ls
+            ce_w = np.full(n_tok, 1.0 / max(1, n_tok), np.float32)
+
+            def _probe_head(i, h, pre, _t):
+                dh, dpre, _ = LP.head_ce_kl(model, h, pre, ids, ls, ce_w=ce_w)
+                return dh, dpre, {}
+
+            (_, info), = model.rows_grads_fn([r], none, scale, _probe_head, teacher=False)
+            lg = info["loop_grads"]
+            for k, g_arr in lg.items():
+                if not k.endswith(".lora_b"):
+                    continue
+                if ".ffn.gate." in k or ".indexer." in k:
+                    continue
+                parts = k.split(".")
+                if len(parts) >= 4 and parts[2] == "blocks" and parts[3].isdigit():
+                    L = int(parts[3])
+                    if L in scores:
+                        scores[L] += float(np.linalg.norm(g_arr))
+    finally:
+        model.passes = keep_passes
+        if keep_loop is not None:
+            model.set_loop(keep_loop)
+
+    mean_scores = {L: scores[L] / float(max(1, int(probe_steps))) for L in adapted}
+    # Guard against all-zero sensitivity (e.g. v1 tanh at zero init) -> uniform scores
+    if sum(mean_scores.values()) <= 1e-12:
+        weights_l = {L: 1.0 for L in adapted}
+    else:
+        eps_s = max(mean_scores.values()) * 1e-3 + 1e-12
+        weights_l = {L: (mean_scores[L] + eps_s) ** float(alpha) for L in adapted}
+
+    step_r = max(1, int(rank_step))
+    lo_r = max(step_r, int(math.ceil(min_rank / step_r)) * step_r)
+    hi_r = max(lo_r, int(max_rank // step_r) * step_r)
+    denom_w = sum(weights_l[L] * cost_per_r[L] for L in adapted)
+    ranks = {}
+    for L in adapted:
+        raw_r = (float(budget_params) * weights_l[L]) / max(denom_w, 1e-12)
+        q_r = int(round(raw_r / step_r)) * step_r
+        ranks[L] = max(lo_r, min(hi_r, q_r))
+
+    # Greedy step adjustment to stay as close to budget_params as possible
+    def _tot(rm):
+        return sum(cost_per_r[L] * rm[L] for L in adapted)
+
+    for _ in range(len(adapted) * 16):
+        cur = _tot(ranks)
+        diff = int(budget_params) - cur
+        if diff >= step_r * min(cost_per_r.values()):
+            cands = [L for L in adapted if ranks[L] + step_r <= hi_r
+                     and abs(cur + step_r * cost_per_r[L] - budget_params) < abs(diff)]
+            if not cands:
+                break
+            best = max(cands, key=lambda L: weights_l[L] / max(ranks[L], 1))
+            ranks[best] += step_r
+        elif diff <= -step_r * min(cost_per_r.values()):
+            cands = [L for L in adapted if ranks[L] - step_r >= lo_r
+                     and abs(cur - step_r * cost_per_r[L] - budget_params) < abs(diff)]
+            if not cands:
+                break
+            worst = min(cands, key=lambda L: weights_l[L] / max(ranks[L], 1))
+            ranks[worst] -= step_r
+        else:
+            break
+    return ranks, mean_scores
+
+
+R6_DEPTH_CURRICULUM = "0:2=0.5,3=0.5;150:2=0.25,3=0.75;600:2=0.2,3=0.65,4=0.15"
+
+
+def parse_deep_sup_weights(raw):
+    if not raw:
+        return ()
+    if isinstance(raw, str):
+        vals = tuple(float(x.strip()) for x in raw.split(",") if x.strip())
+    else:
+        vals = tuple(float(x) for x in raw)
+    if any(w < 0.0 or not math.isfinite(w) for w in vals) or (vals and sum(vals) <= 0.0):
+        raise ValueError(f"invalid deep_sup_weights {raw!r}")
+    return vals
+
+
+def deep_sup_schedule(weights, depth):
+    """Map adapted passes p = 1..depth-1 -> CE weights."""
+    depth = int(depth)
+    if depth <= 1:
+        return {}
+    if not weights or depth == 2:
+        return {depth - 1: 1.0}
+    n_adapt = depth - 1
+    if len(weights) == n_adapt:
+        return {p: float(weights[p - 1]) for p in range(1, depth)}
+    if len(weights) < n_adapt:
+        w_final = float(weights[-1])
+        w_rest = float(sum(weights[:-1])) if len(weights) > 1 else max(0.0, 1.0 - w_final)
+        each = w_rest / float(n_adapt - 1)
+        out = {p: each for p in range(1, depth - 1)}
+        out[depth - 1] = w_final
+        return out
+    tail = [float(x) for x in weights[-n_adapt:]]
+    tot = sum(tail)
+    scale = float(sum(weights)) / tot if tot > 0 else 1.0
+    return {p: tail[p - 1] * scale for p in range(1, depth)}
+
+
+def parse_depth_curriculum(raw):
+    """Parse depth curriculum ('r6' or '0:2=0.5,3=0.5;150:2=0.25,3=0.75;...') -> [(start_step, [(depth, prob)])]."""
+    if not raw:
+        return []
+    s = R6_DEPTH_CURRICULUM if str(raw).strip().lower() == "r6" else str(raw).strip()
+    stages = []
+    for chunk in s.split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if ":" not in chunk:
+            raise ValueError(f"depth_curriculum stage {chunk!r} must have 'step:d=p,...' format")
+        st_str, dist_str = chunk.split(":", 1)
+        start = int(st_str.strip())
+        pairs = []
+        for item in dist_str.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            d_str, p_str = item.split("=", 1)
+            d, p = int(d_str.strip()), float(p_str.strip())
+            if d < 2 or p < 0.0:
+                raise ValueError(f"invalid depth_curriculum entry {item!r}")
+            pairs.append((d, p))
+        tot = sum(p for _, p in pairs)
+        if tot <= 0.0:
+            raise ValueError(f"depth_curriculum stage {chunk!r} has zero probability mass")
+        stages.append((start, [(d, p / tot) for d, p in pairs]))
+    stages.sort(key=lambda x: x[0])
+    return stages
+
+
+def sample_depth_curriculum(rng, step, curriculum):
+    active = curriculum[0][1]
+    for start, dist in curriculum:
+        if step >= start:
+            active = dist
+        else:
+            break
+    r = rng.random()
+    acc = 0.0
+    for d, p in active:
+        acc += p
+        if r < acc:
+            return int(d)
+    return int(active[-1][0])
 
 
 def pass_groups(picks, rows_per_pass, pass_tokens=0):
@@ -107,8 +630,16 @@ def lr_groups(cfg, mult):
     def lr_of(k):
         if LP.is_gate_key(k):
             return cfg.lr * cfg.gate_lr_mult * mult
-        return (cfg.lr if k.startswith("loop.entry.") else cfg.lora_lr) * mult
-    wd_of = lambda k: 0.0 if LP.is_gate_key(k) else cfg.wd  # noqa: E731
+        if LP.is_router_or_adaln_key(k):
+            base = cfg.router_lr if cfg.router_lr > 0 else (cfg.lr if k.startswith("loop.halt.") else cfg.lora_lr)
+            return base * mult
+        if k.startswith("loop.entry."):
+            return cfg.lr * mult
+        if LP.is_lora_b_key(k):
+            return cfg.lora_lr * cfg.lora_b_lr_mult * mult
+        return cfg.lora_lr * mult
+
+    wd_of = lambda k: 0.0 if LP.is_no_wd_key(k) else cfg.wd  # noqa: E731
     return lr_of, wd_of
 
 
@@ -196,84 +727,389 @@ class LoopSFT:
         model.control = bool(cfg.control)
         if model.loop is None:
             model.set_loop(model.new_loop())
-        self.opt = T.new_opt(LP.loop_to_tensors(model.loop))
+        init_t = LP.loop_to_tensors(model.loop)
+        self.opt = T.new_opt(init_t)
+        self.ema = {k: v.copy() for k, v in init_t.items()} if float(cfg.ema_decay) > 0.0 else None
+        self.famo = FAMO(lr=cfg.famo_lr, gamma=cfg.famo_gamma) if cfg.famo else None
         self.step = 0
         self.stop_id = getattr(model, "stop_id", None)
         self.rows_digest = rows_digest(self.sup, self.ret)
+        self._curriculum = parse_depth_curriculum(cfg.depth_curriculum)
+        self._cursor_cache = {0: (0, 0)}  # step -> (sup_cursor, ret_cursor) for independent_cursors
 
     # ---- data order (deterministic in (seed, step))
     def _perm(self, n, epoch, salt):
         return np.random.default_rng([self.cfg.seed, salt, epoch]).permutation(n)
 
+    def _cursors_at(self, step):
+        if step in self._cursor_cache:
+            return self._cursor_cache[step]
+        s0 = max(k for k in self._cursor_cache if k <= step)
+        sc, rc = self._cursor_cache[s0]
+        for s in range(s0, step):
+            rng = random.Random(self.cfg.seed * 1_000_003 + s)
+            for _ in range(self.cfg.rows_per_step):
+                if bool(self.ret) and rng.random() < self.cfg.ret_frac:
+                    rc += 1
+                else:
+                    sc += 1
+            self._cursor_cache[s + 1] = (sc, rc)
+        return sc, rc
+
     def plan(self, step):
         """[(row, depth)] for optimizer step `step`: replayable from the seed alone."""
         rng = random.Random(self.cfg.seed * 1_000_003 + step)
         picks = []
-        for j in range(self.cfg.rows_per_step):
-            use_ret = bool(self.ret) and rng.random() < self.cfg.ret_frac
-            pool, salt = (self.ret, 2) if use_ret else (self.sup, 1)
-            k = step * self.cfg.rows_per_step + j
-            perm = self._perm(len(pool), k // len(pool), salt)
-            picks.append(pool[int(perm[k % len(pool)])])
+        if self.cfg.independent_cursors:
+            sc, rc = self._cursors_at(step)
+            for _ in range(self.cfg.rows_per_step):
+                use_ret = bool(self.ret) and rng.random() < self.cfg.ret_frac
+                if use_ret:
+                    pool, salt, k = self.ret, 2, rc
+                    rc += 1
+                else:
+                    pool, salt, k = self.sup, 1, sc
+                    sc += 1
+                perm = self._perm(len(pool), k // len(pool), salt)
+                picks.append(pool[int(perm[k % len(pool)])])
+            self._cursor_cache[step + 1] = (sc, rc)
+        else:
+            for j in range(self.cfg.rows_per_step):
+                use_ret = bool(self.ret) and rng.random() < self.cfg.ret_frac
+                pool, salt = (self.ret, 2) if use_ret else (self.sup, 1)
+                k = step * self.cfg.rows_per_step + j
+                perm = self._perm(len(pool), k // len(pool), salt)
+                picks.append(pool[int(perm[k % len(pool)])])
         groups = pass_groups(picks, self.cfg.rows_per_pass, self.cfg.pass_tokens)
-        return [(g, 1 if self.cfg.control else sample_depth(rng, self.cfg.max_train_passes, self.cfg.t2_prob))
-                for g in groups]
+        if self.cfg.control:
+            return [(g, 1) for g in groups]
+        if self._curriculum:
+            return [(g, sample_depth_curriculum(rng, step, self._curriculum)) for g in groups]
+        return [(g, sample_depth(rng, self.cfg.max_train_passes, self.cfg.t2_prob)) for g in groups]
 
     # ---- objective
-    def _head(self, rows, metrics):
+    def _has_v2_head_opts(self):
+        cfg = self.cfg
+        return (
+            float(cfg.diff_ce_gamma) > 0.0
+            or float(cfg.sel_kl_high_ent_mult) != 1.0
+            or float(cfg.lam_halt) > 0.0
+            or bool(cfg.deep_sup_weights)
+            or float(cfg.lam_redi) > 0.0
+            or bool(cfg.famo)
+            or cfg.stage != "sft"
+        )
+
+    def _compute_opdvr_teachers(self, rows):
+        """Resolve per-row (rel, idx, lp) from precomputed fields or deeper T=max(3, spec.passes) forward."""
         cfg, m = self.cfg, self.m
+        out = [None] * len(rows)
+        need = []
+        for i, r in enumerate(rows):
+            if r.get("teacher_topk_idx") is not None and r.get("teacher_topk_lp") is not None:
+                o = row_objective(r, cfg)
+                rel = np.asarray(r.get("teacher_topk_rel", o["rel"]), np.int64)
+                out[i] = (rel, r["teacher_topk_idx"], r["teacher_topk_lp"])
+            else:
+                need.append(i)
+        if need:
+            keep_p = m.passes
+            try:
+                m.passes = max(3, int(m.spec.passes))
+                sub = [rows[i] for i in need]
+                th, tp = m.final_states(sub, self.none, cfg.scale)
+                for j, i in enumerate(need):
+                    r = rows[i]
+                    o = row_objective(r, cfg)
+                    rel = o["rel"]
+                    idx, lp, _ = LP.teacher_topk(m, th[j], tp[j], rel + o["ls"] - 1, k=cfg.kl_topk)
+                    out[i] = (rel, idx, lp)
+            finally:
+                m.passes = keep_p
+        return out
+
+    def _head(self, rows, metrics, *, depth=None, famo_w=None, opdvr_teachers=None, advantages=None):
+        cfg, m = self.cfg, self.m
+        eff_depth = int(depth if depth is not None else m.passes)
+        v2_head = self._has_v2_head_opts()
+        ds_sched = deep_sup_schedule(cfg.deep_sup_weights, eff_depth)
+        w_final = ds_sched.get(eff_depth - 1, 1.0) if not cfg.control else 1.0
+        fw = famo_w or {}
 
         def head_fn(i, h, pre, teacher):
             r = rows[i]
             o = row_objective(r, cfg)
             ids, ls, n, sup = r["input_ids"], o["ls"], o["n"], o["sup"]
-            w_kl = cfg.lam_kl * (0.5 if sup else 1.0)
+
+            if cfg.stage == "opdvr":
+                rel_t, idx_t, lp_t = opdvr_teachers[i]
+                dh, dpre, oinfo = opdvr_cross_loop_loss(
+                    m, h, pre, ids, ls, teacher_idx=idx_t, teacher_lp=lp_t, rel=rel_t,
+                    token_w=r.get("opdvr_token_w"), weight=float(cfg.opdvr_lam),
+                )
+                kl_mean = 0.0
+                if cfg.lam_kl > 0 and teacher is not None:
+                    rel = o["rel"]
+                    idx, lp, _ = LP.teacher_topk(m, teacher[0], teacher[1], rel + ls - 1, k=cfg.kl_topk)
+                    kl = {"rel": rel, "idx": idx, "lp": lp, "w": cfg.lam_kl * (0.5 if sup else 1.0)}
+                    dh_k, dp_k, kinfo = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=np.zeros(n, np.float32), kl=kl)
+                    dh, dpre = dh + dh_k, dpre + dp_k
+                    kl_mean = kinfo["kl_mean"]
+                metrics.append({"kind": r.get("kind", "sup"), "ce": oinfo["opdvr_mean"], "opdvr": oinfo["opdvr_mean"],
+                                "kl": kl_mean, "stop": 0.0, "tokens": len(ids) - 1, "sup_tokens": o["n_sup"],
+                                "depth": eff_depth})
+                return dh, dpre, {}
+
+            if cfg.stage == "rltt_sapo":
+                adv = float(advantages[i]) if advantages is not None else float(r.get("advantage", 0.0))
+                olp = r.get("old_logp")
+                if olp is None and teacher is not None:
+                    t_ids = np.asarray(ids[ls:], np.int32)
+                    _, _, _, nll_0, _ = LP.teacher_stats(
+                        m, teacher[0], teacher[1], np.arange(n) + ls - 1,
+                        target_ids=t_ids, want_topk=False, want_entropy=False,
+                    )
+                    olp = -nll_0
+                elif olp is None:
+                    olp = np.zeros(n, dtype=np.float32)
+                mask = r.get("loss_mask")
+                dh, dpre, rinfo = rltt_sapo_loss(
+                    m, h, pre, ids, ls, old_logp=olp, advantage=adv, mask=mask,
+                    tau_pos=cfg.sapo_tau_pos, tau_neg=cfg.sapo_tau_neg,
+                    luffy_beta=cfg.luffy_beta, off_policy=bool(r.get("off_policy", False)),
+                    weight=float(w_final),
+                )
+                kl_mean = 0.0
+                if cfg.lam_kl > 0 and teacher is not None:
+                    rel = o["rel"]
+                    idx, lp, _ = LP.teacher_topk(m, teacher[0], teacher[1], rel + ls - 1, k=cfg.kl_topk)
+                    kl = {"rel": rel, "idx": idx, "lp": lp, "w": cfg.lam_kl}
+                    dh_k, dp_k, kinfo = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=np.zeros(n, np.float32), kl=kl)
+                    dh, dpre = dh + dh_k, dpre + dp_k
+                    kl_mean = kinfo["kl_mean"]
+                metrics.append({"kind": r.get("kind", "sup"), "ce": rinfo["rltt_sapo"],
+                                "rltt_sapo": rinfo["rltt_sapo"], "advantage": adv,
+                                "kl": kl_mean, "stop": 0.0, "tokens": len(ids) - 1, "sup_tokens": o["n_sup"],
+                                "depth": eff_depth})
+                return dh, dpre, {}
+
+            w_kl = cfg.lam_kl * (0.5 if sup else 1.0) * fw.get("kl", 1.0)
             want_kl = w_kl > 0 and (not sup or cfg.kl_on_all)
             thinks = bool(o["spans"])
+            guard = cfg.lam_stop > 0 and thinks and self.stop_id is not None
             kl = stop = None
-            if want_kl or (cfg.lam_stop > 0 and thinks):
+
+            if not v2_head:
+                if want_kl or (cfg.lam_stop > 0 and thinks):
+                    rel = o["rel"]
+                    pos = np.arange(n) if guard else rel
+                    idx, lp, ex = LP.teacher_topk(m, teacher[0], teacher[1], pos + ls - 1, k=cfg.kl_topk,
+                                                  extra_ids=(self.stop_id,) if guard else ())
+                    if want_kl:
+                        sel = mx.array(np.searchsorted(pos, rel).astype(np.int32))
+                        kl = {"rel": rel, "idx": idx[sel], "lp": lp[sel], "w": w_kl}
+                    if guard:
+                        stop = {"id": self.stop_id, "mask": o["stop_mask"], "ref": ex[:, 0], "w": cfg.lam_stop}
+                dh, dpre, info = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=o["ce_w"], kl=kl, stop=stop)
+                metrics.append({"kind": r.get("kind", "sup"), "ce": info["ce_sum"], "kl": info["kl_mean"],
+                                "stop": info["stop_mean"], "tokens": len(ids) - 1, "sup_tokens": o["n_sup"]})
+                return dh, dpre, {}
+
+            want_diff_ce = sup and float(cfg.diff_ce_gamma) > 0.0
+            want_halt = (
+                sup and float(cfg.lam_halt) > 0.0 and not cfg.control
+                and m.loop is not None and "halt" in m.loop and getattr(m, "_last_s0", None) is not None
+            )
+            want_ent = want_kl and float(cfg.sel_kl_high_ent_mult) != 1.0
+            need_full = guard or want_diff_ce or want_halt
+            nll_0 = None
+            if want_kl or need_full:
                 rel = o["rel"]
-                guard = cfg.lam_stop > 0 and thinks and self.stop_id is not None
-                pos = np.arange(n) if guard else rel
-                idx, lp, ex = LP.teacher_topk(m, teacher[0], teacher[1], pos + ls - 1, k=cfg.kl_topk,
-                                              extra_ids=(self.stop_id,) if guard else ())
+                pos = np.arange(n) if need_full else rel
+                t_ids = np.asarray(ids[ls:], np.int32)[pos] if (want_diff_ce or want_halt) else None
+                idx, lp, ex, nll_0, ent_0 = LP.teacher_stats(
+                    m, teacher[0], teacher[1], pos + ls - 1,
+                    k=cfg.kl_topk, extra_ids=(self.stop_id,) if guard else (),
+                    target_ids=t_ids, want_topk=want_kl, want_entropy=want_ent,
+                )
                 if want_kl:
-                    sel = mx.array(np.searchsorted(pos, rel).astype(np.int32))
+                    sel_np = np.searchsorted(pos, rel).astype(np.int32)
+                    sel = mx.array(sel_np)
                     kl = {"rel": rel, "idx": idx[sel], "lp": lp[sel], "w": w_kl}
+                    if want_ent and ent_0 is not None:
+                        ent_rel = ent_0[sel_np]
+                        tok_w = np.where(ent_rel > float(cfg.sel_kl_ent_thresh),
+                                         float(cfg.sel_kl_high_ent_mult), 1.0).astype(np.float32)
+                        kl["token_w"] = mx.array(tok_w)
                 if guard:
-                    stop = {"id": self.stop_id, "mask": o["stop_mask"], "ref": ex[:, 0], "w": cfg.lam_stop}
-            dh, dpre, info = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=o["ce_w"], kl=kl, stop=stop)
-            metrics.append({"kind": r.get("kind", "sup"), "ce": info["ce_sum"], "kl": info["kl_mean"],
-                            "stop": info["stop_mean"], "tokens": len(ids) - 1, "sup_tokens": o["n_sup"]})
-            return dh, dpre, {}
+                    stop = {"id": self.stop_id, "mask": o["stop_mask"], "ref": ex[:, 0],
+                            "w": cfg.lam_stop * fw.get("stop", 1.0)}
+
+            ce_w = o["ce_w"].copy()
+            if want_diff_ce and nll_0 is not None:
+                active = ce_w > 0
+                if active.any():
+                    dw = 1.0 + float(cfg.diff_ce_gamma) * np.clip(nll_0[active], 0.0, 4.0)
+                    dw = dw / max(float(np.mean(dw)), 1e-8)
+                    ce_w[active] = (ce_w[active] * dw).astype(np.float32)
+            ce_famo_mult = fw.get("ce_t2" if eff_depth <= 2 else "ce_t3", 1.0)
+            ce_scale = float(w_final) * float(ce_famo_mult)
+            if ce_scale != 1.0:
+                ce_w = (ce_w * np.float32(ce_scale)).astype(np.float32)
+
+            dh, dpre, info = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=ce_w, kl=kl, stop=stop)
+            redi_loss = None
+            err_mask = r.get("error_mask")
+            if err_mask is None:
+                err_mask = r.get("redi_mask")
+            if float(cfg.lam_redi) > 0.0 and err_mask is not None:
+                dh_r, dp_r, r_info = redi_critical_token_loss(
+                    m, h, pre, ids, ls, err_mask,
+                    weight=float(cfg.lam_redi) * fw.get("redi", 1.0), clip_nll=cfg.redi_clip,
+                )
+                dh = dh + dh_r
+                dpre = dpre + dp_r
+                redi_loss = r_info["redi_mean"]
+            out_info = {}
+            halt_loss = 0.0
+            if want_halt and nll_0 is not None:
+                active_mask = (o["ce_w"] > 0).astype(np.float32)
+                halt_loss, d_pw, d_pb = LP.halt_probe_loss_and_grads(
+                    m._last_s0[0][i], m.loop["halt"], ls, n, active_mask, nll_0, info["nll"],
+                    lam_halt=cfg.lam_halt * fw.get("halt", 1.0), margin=cfg.halt_margin,
+                )
+                out_info["halt_grads"] = {"proj_w": d_pw, "proj_b": d_pb}
+            ce_report = info["ce_sum"] / ce_scale if ce_scale > 0 else info["ce_sum"]
+            met = {"kind": r.get("kind", "sup"), "ce": ce_report, "kl": info["kl_mean"],
+                   "stop": info["stop_mean"], "tokens": len(ids) - 1, "sup_tokens": o["n_sup"],
+                   "depth": eff_depth}
+            if want_halt:
+                met["halt"] = halt_loss
+            if redi_loss is not None:
+                met["redi"] = redi_loss
+            metrics.append(met)
+            return dh, dpre, out_info
         return head_fn
 
+    def _inter_head(self, rows, depth, *, famo_w=None, advantages=None):
+        cfg, m = self.cfg, self.m
+        if not cfg.deep_sup_weights or depth < 3 or cfg.control or cfg.stage == "opdvr":
+            return None
+        ds_sched = deep_sup_schedule(cfg.deep_sup_weights, depth)
+        fw = famo_w or {}
+
+        def inter_head_fn(i, p_idx, h, pre):
+            w_p = float(ds_sched.get(p_idx, 0.0))
+            r = rows[i]
+            o = row_objective(r, cfg)
+            if cfg.stage == "rltt_sapo":
+                adv = float(advantages[i]) if advantages is not None else float(r.get("advantage", 0.0))
+                olp = r.get("old_logp")
+                if olp is None:
+                    olp = np.zeros(o["n"], dtype=np.float32)
+                dh, dpre, _ = rltt_sapo_loss(
+                    m, h, pre, r["input_ids"], o["ls"], old_logp=olp, advantage=adv,
+                    mask=r.get("loss_mask"), tau_pos=cfg.sapo_tau_pos, tau_neg=cfg.sapo_tau_neg,
+                    luffy_beta=cfg.luffy_beta, off_policy=bool(r.get("off_policy", False)),
+                    weight=w_p,
+                )
+                return dh, dpre, {}
+            ce_mult = fw.get("ce_t2" if p_idx <= 1 else "ce_t3", 1.0)
+            ce_w = (o["ce_w"] * np.float32(w_p * ce_mult)).astype(np.float32)
+            dh, dpre, _ = LP.head_ce_kl(m, h, pre, r["input_ids"], o["ls"], ce_w=ce_w)
+            return dh, dpre, {}
+
+        return inter_head_fn
+
     def need_teacher(self):
-        return self.cfg.lam_kl > 0 or self.cfg.lam_stop > 0
+        return (
+            self.cfg.lam_kl > 0
+            or self.cfg.lam_stop > 0
+            or float(self.cfg.diff_ce_gamma) > 0.0
+            or float(self.cfg.lam_halt) > 0.0
+            or self.cfg.stage == "rltt_sapo"
+        )
 
     # ---- one optimizer step
     def train_step(self):
         cfg, m = self.cfg, self.m
         t0 = time.perf_counter()
-        acc, metrics, depths = None, [], []
-        for rows, depth in self.plan(self.step):
-            m.passes = depth
-            depths.append(depth)
-            res = m.rows_grads_fn(rows, self.none, cfg.scale, self._head(rows, metrics), teacher=self.need_teacher())
-            for _, info in res:
-                if info["route_flips_recompute"]:
-                    raise RuntimeError("router replay mismatch on recompute")
-                g = info["loop_grads"]
-                acc = g if acc is None else {k: (acc[k] + g[k]).astype(np.float32) for k in acc}
+        acc, metrics, depths, rdivs, rlds = None, [], [], [], []
+        famo_w = self.famo.weights() if self.famo is not None else {}
+        m.lam_router_div = float(cfg.lam_router_div) * famo_w.get("router_div", 1.0)
+        m.router_div_target = float(cfg.router_div_target)
+        m.lam_rld = float(cfg.lam_rld) * famo_w.get("rld", 1.0)
+        m.rld_floor = float(cfg.rld_floor)
+        m.rld_ceiling = float(cfg.rld_ceiling)
+        try:
+            for g_idx, (rows, depth) in enumerate(self.plan(self.step)):
+                opdvr_teachers = self._compute_opdvr_teachers(rows) if cfg.stage == "opdvr" else None
+                advantages = None
+                if cfg.stage == "rltt_sapo":
+                    if any("reward" in r for r in rows):
+                        gids = [r.get("group_id") for r in rows] if any("group_id" in r for r in rows) else None
+                        advantages = counterfactual_depth_advantages(
+                            [float(r.get("reward", 0.0)) for r in rows],
+                            [float(r.get("reward_t1_mean", 0.0)) for r in rows],
+                            group_ids=gids,
+                        )
+                    else:
+                        advantages = np.asarray([float(r.get("advantage", 0.0)) for r in rows], dtype=np.float32)
+                m.passes = depth
+                depths.append(depth)
+                if float(cfg.s0_jitter_prob) > 0.0 and float(cfg.s0_jitter_std) > 0.0 and not cfg.control:
+                    m.s0_jitter = (float(cfg.s0_jitter_prob), float(cfg.s0_jitter_std),
+                                   int(cfg.seed) * 1_000_003 + self.step * 997 + g_idx)
+                else:
+                    m.s0_jitter = None
+                res = m.rows_grads_fn(
+                    rows, self.none, cfg.scale,
+                    self._head(rows, metrics, depth=depth, famo_w=famo_w,
+                               opdvr_teachers=opdvr_teachers, advantages=advantages),
+                    teacher=self.need_teacher(),
+                    inter_head_fn=self._inter_head(rows, depth, famo_w=famo_w, advantages=advantages),
+                )
+                for _, info in res:
+                    if info["route_flips_recompute"]:
+                        raise RuntimeError("router replay mismatch on recompute")
+                    g = info["loop_grads"]
+                    acc = g if acc is None else {k: (acc[k] + g[k]).astype(np.float32) for k in acc}
+                    if "router_div" in info:
+                        rdivs.append(info["router_div"])
+                    if "rld" in info:
+                        rlds.append(info["rld"])
+        finally:
+            m.s0_jitter = None
+            m.lam_router_div = 0.0
+            m.lam_rld = 0.0
         mult = LP.cosine_lr(self.step, cfg.steps, cfg.warmup_frac, cfg.min_lr_ratio)
         lr_of, wd_of = lr_groups(cfg, mult)
         params = LP.loop_to_tensors(m.loop)
         sq = {"entry": 0.0, "lora": 0.0}
         for k, v in acc.items():
             sq["entry" if k.startswith("loop.entry.") else "lora"] += float(np.sum((v / cfg.rows_per_step) ** 2))
-        new, self.opt, st = LP.clip_and_adam_groups(params, acc, cfg.rows_per_step, self.opt, lr_of=lr_of,
-                                                    group_of=lambda k: "gate" if k.startswith("loop.entry.") else "lora",
-                                                    wd_of=wd_of, clip=cfg.clip)
+        if float(cfg.gate_clip) > 0.0:
+            group_of = lambda k: "gate" if LP.is_no_wd_key(k) else "lora"  # noqa: E731
+            clip_of = lambda gk: cfg.gate_clip if gk == "gate" else cfg.clip  # noqa: E731
+        else:
+            group_of = lambda k: "gate" if k.startswith("loop.entry.") else "lora"  # noqa: E731
+            clip_of = None
+        if cfg.optimizer == "lora_muon":
+            new, self.opt, st = LP.step_lora_muon(
+                params, acc, cfg.rows_per_step, self.opt, lr_of=lr_of,
+                group_of=group_of, wd_of=wd_of, clip=cfg.clip, clip_of=clip_of,
+                muon_beta=cfg.muon_beta,
+            )
+        else:
+            new, self.opt, st = LP.clip_and_adam_groups(
+                params, acc, cfg.rows_per_step, self.opt, lr_of=lr_of,
+                group_of=group_of, wd_of=wd_of, clip=cfg.clip, clip_of=clip_of,
+            )
+        if self.ema is not None:
+            d = np.float32(cfg.ema_decay)
+            one_m_d = np.float32(1.0) - d
+            for k in new:
+                self.ema[k] = (d * self.ema[k] + one_m_d * new[k]).astype(np.float32)
         m.set_loop(LP.tensors_to_loop(new, m.spec))
         m.passes = 1 if cfg.control else m.spec.passes
         self.step += 1
@@ -285,6 +1121,43 @@ class LoopSFT:
                "grad_norm": st["grad_norm"], "grad_norm_entry": math.sqrt(sq["entry"]),
                "grad_norm_lora": math.sqrt(sq["lora"]), "t_step_s": time.perf_counter() - t0,
                "peak_gb": mx.get_peak_memory() / 1e9, "entry": LP.entry_stats(m.loop)}
+        if rdivs:
+            rec["router_div"] = float(np.mean(rdivs))
+        if rlds:
+            rec["rld"] = float(np.mean(rlds))
+        halts = [x["halt"] for x in metrics if "halt" in x]
+        if halts:
+            rec["halt"] = float(np.mean(halts))
+        redis = [x["redi"] for x in metrics if "redi" in x]
+        if redis:
+            rec["redi"] = float(np.mean(redis))
+        opdvrs = [x["opdvr"] for x in metrics if "opdvr" in x]
+        if opdvrs:
+            rec["opdvr"] = float(np.mean(opdvrs))
+        sapos = [x["rltt_sapo"] for x in metrics if "rltt_sapo" in x]
+        if sapos:
+            rec["rltt_sapo"] = float(np.mean(sapos))
+        if self.famo is not None:
+            curr_famo = {}
+            ce_t2 = [x["ce"] for x in sup if x.get("depth", 2) <= 2]
+            ce_t3 = [x["ce"] for x in sup if x.get("depth", 2) >= 3]
+            if ce_t2:
+                curr_famo["ce_t2"] = float(np.mean(ce_t2))
+            if ce_t3:
+                curr_famo["ce_t3"] = float(np.mean(ce_t3))
+            if cfg.lam_kl > 0:
+                curr_famo["kl"] = rec["kl"]
+            if redis:
+                curr_famo["redi"] = rec["redi"]
+            if cfg.lam_stop > 0:
+                curr_famo["stop"] = rec["stop"]
+            if rdivs:
+                curr_famo["router_div"] = rec["router_div"]
+            if halts:
+                curr_famo["halt"] = rec["halt"]
+            if rlds:
+                curr_famo["rld"] = rec["rld"]
+            rec["famo_weights"] = self.famo.update(curr_famo)
         budget = gate_budget(cfg, self.step)
         rec["gate_budget"] = budget
         for e in rec["entry"].values():
@@ -296,11 +1169,23 @@ class LoopSFT:
         d = self.out / "ckpt" / f"step-{self.step:06d}"
         d.mkdir(parents=True, exist_ok=False)
         LP.save_loop(d / "loop", self.m.spec, self.m.loop, training={"step": self.step, "cfg": asdict(self.cfg)})
+        if self.ema is not None:
+            LP.save_loop(
+                d / "loop_ema", self.m.spec, LP.tensors_to_loop(self.ema, self.m.spec),
+                training={"step": self.step, "cfg": asdict(self.cfg), "ema": True, "ema_decay": self.cfg.ema_decay},
+            )
         opt_t = {f"m.{k}": v for k, v in self.opt["m"].items()} | {f"v.{k}": v for k, v in self.opt["v"].items()}
+        if self.opt.get("muon_m"):
+            opt_t.update({f"muon_m.{k}": v for k, v in self.opt["muon_m"].items()})
         osha = T.save_tensors(opt_t, d / "optimizer.safetensors")
-        (d / "state.json").write_text(json.dumps({"step": self.step, "adam_t": self.opt["t"],
-                                                  "optimizer_sha256": osha, "cfg": asdict(self.cfg),
-                                                  "rows_digest": self.rows_digest, **(extra or {})}, indent=1) + "\n")
+        state_obj = {
+            "step": self.step, "adam_t": self.opt["t"], "optimizer_sha256": osha,
+            "cfg": asdict(self.cfg), "rows_digest": self.rows_digest,
+            **({"has_ema": True} if self.ema is not None else {}),
+            **({"famo": self.famo.state_dict()} if self.famo is not None else {}),
+            **(extra or {}),
+        }
+        (d / "state.json").write_text(json.dumps(state_obj, indent=1) + "\n")
         return d
 
     def load(self, ckpt):
@@ -313,6 +1198,9 @@ class LoopSFT:
             raise ValueError(f"{d}: loop spec {spec} != {self.m.spec}")
         saved, now = st.get("cfg") or {}, asdict(self.cfg)
         saved = {**{k: v for k, v in asdict(SFTConfig()).items() if k not in saved}, **saved}  # fields added later
+        for d_cfg in (saved, now):
+            if "deep_sup_weights" in d_cfg:
+                d_cfg["deep_sup_weights"] = parse_deep_sup_weights(d_cfg["deep_sup_weights"])
         diff = {k: (saved.get(k), now.get(k)) for k in sorted(set(saved) | set(now)) if saved.get(k) != now.get(k)}
         if diff:  # e.g. the control resumed without --control would silently train a hybrid
             raise ValueError(f"{d}: resume config differs from the checkpoint's (saved, now): {diff}")
@@ -323,6 +1211,17 @@ class LoopSFT:
         ot = T.load_tensors(d / "optimizer.safetensors")
         keys = set(LP.loop_to_tensors(loop))
         self.opt = {"t": int(st["adam_t"]), "m": {k: ot[f"m.{k}"] for k in keys}, "v": {k: ot[f"v.{k}"] for k in keys}}
+        muon_m = {k[len("muon_m."):]: v for k, v in ot.items() if k.startswith("muon_m.")}
+        if muon_m:
+            self.opt["muon_m"] = muon_m
+        if float(self.cfg.ema_decay) > 0.0:
+            if (d / "loop_ema" / "loop_config.json").is_file():
+                _, ema_loop = LP.load_loop(d / "loop_ema")
+                self.ema = LP.loop_to_tensors(ema_loop)
+            else:
+                self.ema = LP.loop_to_tensors(loop)
+        if self.famo is not None and "famo" in st:
+            self.famo.load_state_dict(st["famo"])
         self.step = int(st["step"])
         return st
 

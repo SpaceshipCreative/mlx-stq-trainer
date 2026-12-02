@@ -47,13 +47,15 @@ class HyperConnection:
         self.weight, self.scale, self.bias = (mx.stop_gradient(t.astype(mx.float32)) for t in (weight, scale, bias))
         self.hc_mult, self.norm_eps, self.sinkhorn_iters, self.eps = hc_mult, norm_eps, sinkhorn_iters, eps
 
-    def __call__(self, streams):
+    def __call__(self, streams, *, scale_delta=None, bias_delta=None):
         h = self.hc_mult
         flat = streams.astype(mx.float32).reshape(*streams.shape[:-2], -1)
         mixes = (flat @ self.weight.T) * mx.rsqrt(mx.mean(flat * flat, axis=-1, keepdims=True) + self.norm_eps)
-        pre = mx.sigmoid(mixes[..., :h] * self.scale[0] + self.bias[:h]) + self.eps
-        post = 2 * mx.sigmoid(mixes[..., h:2 * h] * self.scale[1] + self.bias[h:2 * h])
-        comb = (mixes[..., 2 * h:] * self.scale[2] + self.bias[2 * h:]).reshape(*flat.shape[:-1], h, h)
+        scale = self.scale if scale_delta is None else self.scale + scale_delta.astype(mx.float32)
+        bias = self.bias if bias_delta is None else self.bias + bias_delta.astype(mx.float32)
+        pre = mx.sigmoid(mixes[..., :h] * scale[0] + bias[:h]) + self.eps
+        post = 2 * mx.sigmoid(mixes[..., h:2 * h] * scale[1] + bias[h:2 * h])
+        comb = (mixes[..., 2 * h:] * scale[2] + bias[2 * h:]).reshape(*flat.shape[:-1], h, h)
         return pre, post, sinkhorn(comb, iters=self.sinkhorn_iters, eps=self.eps)
 
 
