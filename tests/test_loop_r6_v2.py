@@ -1447,3 +1447,39 @@ def test_r6_presets_synthetic_train_export_and_reload(tmp_path, preset):
     assert meta_ema["source"]["ema"] is True
     meta_z = X.export(ckpt, tmp_path / f"export_{preset}_zero", zero=True)
     assert meta_z["zero_gates"] == {"p1": True, "p2": True}
+
+
+def test_loop_sft_train_init_from_and_opdvr_npz(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+    import loop_sft_train as LST
+
+    # Resolve direct loop dir, ckpt/loop, and ckpt/loop_ema
+    ckpt = tmp_path / "step-000100"
+    (ckpt / "loop").mkdir(parents=True)
+    (ckpt / "loop_ema").mkdir(parents=True)
+    (ckpt / "loop" / "loop_config.json").write_text("{}")
+    (ckpt / "loop_ema" / "loop_config.json").write_text("{}")
+    assert LST.resolve_loop_dir(ckpt, prefer_ema=False) == ckpt / "loop"
+    assert LST.resolve_loop_dir(ckpt, prefer_ema=True) == ckpt / "loop_ema"
+    assert LST.resolve_loop_dir(ckpt / "loop", prefer_ema=True) == ckpt / "loop"
+
+    # Hydrate OPDVR top-K teacher tensors + old_logp from companion .npz shard
+    ids = [1, 2, 3, 4, 5, 6]
+    key = T.tokens_hex(ids[:-1])
+    rows_path = tmp_path / "rows.jsonl"
+    rows_path.write_text(json.dumps({"input_ids": ids, "loss_start": 2, "shard_key": "s0"}) + "\n")
+    npz_path = tmp_path / "opdvr_shard_0000.npz"
+    np.savez(
+        npz_path,
+        s0_topk_ids=np.arange(12, dtype=np.int32).reshape(3, 4),
+        s0_topk_logprobs=np.full((3, 4), -1.5, dtype=np.float16),
+        s0_topk_rel=np.array([0, 1, 2], dtype=np.int64),
+        s0_old_logp=np.array([-0.4, -0.5, -0.6], dtype=np.float32),
+    )
+    loaded, missing = LST.load_rows([str(rows_path)], {key: "entry_0"}, opdvr_npz=[str(npz_path)])
+    assert missing == 0 and len(loaded) == 1
+    r = loaded[0]
+    assert r["teacher_topk_idx"].shape == (3, 4) and r["teacher_topk_idx"].dtype == np.int32
+    assert r["teacher_topk_lp"].shape == (3, 4) and r["teacher_topk_lp"].dtype == np.float32
+    assert np.array_equal(r["teacher_topk_rel"], np.array([0, 1, 2], dtype=np.int64))
+    assert np.allclose(r["old_logp"], np.array([-0.4, -0.5, -0.6], dtype=np.float32))

@@ -173,6 +173,14 @@ def parse_args(argv=None):
                          "between full vals - an early read; the full val stays the pre-registered measurement")
     ap.add_argument("--probe-val-rows", type=int, default=8)
     ap.add_argument("--resume", default=None)
+    ap.add_argument("--init-from", default=None,
+                    help="warm-start weights + LoopSpec (e.g. GoRA ranks) from a loop dir or ckpt/step-XXXXXX dir "
+                         "at step 0 with a fresh optimizer (for stage transitions: sft -> opdvr -> rltt_sapo)")
+    ap.add_argument("--init-ema", action="store_true",
+                    help="when --init-from points to a ckpt/step-XXXXXX dir, load loop_ema instead of loop")
+    ap.add_argument("--opdvr-npz", action="append", default=[],
+                    help="optional .npz shard(s) holding precomputed OPDVR teacher_topk_idx / teacher_topk_lp / old_logp "
+                         "keyed by row['shard_key']")
     ap.add_argument("--time-steps", type=int, default=0, help="run N real steps, write timing.json and the projection")
     ap.add_argument("--low-mem", action="store_true", help="keep_ffn_side=False (recompute the FFN side)")
     ap.add_argument("--mlx-cache-limit-gb", type=float, default=8)
@@ -191,7 +199,20 @@ def probe_rows(val, n):
     return val[::step][:n]
 
 
-def load_rows(paths, idx):
+def resolve_loop_dir(path, *, prefer_ema=False):
+    """Resolve either a direct loop dir (loop_config.json) or a ckpt/step-XXXXXX dir."""
+    p = Path(path)
+    if (p / "loop_config.json").is_file():
+        return p
+    if prefer_ema and (p / "loop_ema" / "loop_config.json").is_file():
+        return p / "loop_ema"
+    if (p / "loop" / "loop_config.json").is_file():
+        return p / "loop"
+    raise FileNotFoundError(f"no loop_config.json found under {p}")
+
+
+def load_rows(paths, idx, opdvr_npz=()):
+    shard_maps = [np.load(Path(np_path)) for np_path in opdvr_npz]
     rows, missing = [], 0
     for p in paths:
         for line in Path(p).read_text().split("\n"):
@@ -203,6 +224,16 @@ def load_rows(paths, idx):
                 missing += 1
                 continue
             r["entry"] = idx[key]
+            skey = r.get("shard_key")
+            if skey and shard_maps:
+                for sm in shard_maps:
+                    if f"{skey}_topk_ids" in sm and f"{skey}_topk_logprobs" in sm:
+                        r["teacher_topk_idx"] = np.asarray(sm[f"{skey}_topk_ids"], dtype=np.int32)
+                        r["teacher_topk_lp"] = np.asarray(sm[f"{skey}_topk_logprobs"], dtype=np.float32)
+                        if f"{skey}_topk_rel" in sm:
+                            r["teacher_topk_rel"] = np.asarray(sm[f"{skey}_topk_rel"], dtype=np.int64)
+                    if f"{skey}_old_logp" in sm:
+                        r["old_logp"] = np.asarray(sm[f"{skey}_old_logp"], dtype=np.float32)
             rows.append(r)
     return rows, missing
 
@@ -284,8 +315,19 @@ def main(argv=None):
         why = power.preflight()
         if why:
             raise SystemExit(f"power preflight refuses: {why}")
+    if a.resume and a.init_from:
+        raise SystemExit("pass at most one of --resume and --init-from")
     mx.set_cache_limit(int(a.mlx_cache_limit_gb) << 30)
-    spec = build_spec_from_args(a)
+    init_loop = None
+    init_dir = None
+    if a.init_from:
+        init_dir = resolve_loop_dir(a.init_from, prefer_ema=a.init_ema)
+        spec, init_loop = LP.load_loop(init_dir)
+    elif a.resume:
+        resume_loop_dir = resolve_loop_dir(a.resume, prefer_ema=False)
+        spec, _ = LP.load_loop(resume_loop_dir)
+    else:
+        spec = build_spec_from_args(a)
     t0 = time.perf_counter()
     import loop_decontam
     unclean = [why for why in (loop_decontam.check_receipt(p) for p in a.rows) if why]
@@ -293,14 +335,17 @@ def main(argv=None):
         raise SystemExit("refusing to train on rows without a passing decontamination receipt (the benchmarks are "
                          "how this run is evaluated):\n  " + "\n  ".join(unclean))
     idx = T.index_entries(*[Path(r) for r in a.entries.split(",")])
-    rows, missing = load_rows(a.rows, idx)
+    rows, missing = load_rows(a.rows, idx, opdvr_npz=a.opdvr_npz)
     if missing:
         raise SystemExit(f"{missing} rows have no cached boundary-20 entry: run the producer on rows.npz first")
     sup = [r for r in rows if r.get("kind", "sup") == "sup"]
     ret = [r for r in rows if r.get("kind") == "ret"]
     val, sup = sup[:a.val_rows], sup[a.val_rows:]
     model = S_model(a, spec)
-    if a.gora_probe_steps > 0 and not a.resume:
+    if init_loop is not None:
+        model.set_loop(init_loop)
+        log({"event": "init_from", "from": str(init_dir), "ema": bool(a.init_ema)})
+    elif a.gora_probe_steps > 0 and not a.resume:
         gora_ranks, gora_scores = S.gora_allocate_ranks(
             model, sup[:max(1, a.gora_probe_steps)],
             probe_steps=a.gora_probe_steps, scale=a.scale,
@@ -369,11 +414,14 @@ def main(argv=None):
         return
     probe = probe_rows(val, a.probe_val_rows) if a.probe_val_every > 0 else []
 
-    def val_rec(step, rows=None, event="val"):
-        return val_record(model, val if rows is None else rows, depths, a.scale, a.pass_tokens, a.control, step, event)
+    def val_rec(step, rows=None, event="val", full_init=False):
+        return val_record(
+            model, val if rows is None else rows, depths, a.scale, a.pass_tokens, a.control, step, event,
+            full_init=full_init,
+        )
 
     if val and tr.step == 0:
-        log(val_rec(0))
+        log(val_rec(0, full_init=bool(init_loop is not None)))
 
     def on_step(rec):
         if power is not None:
@@ -394,11 +442,12 @@ def main(argv=None):
     log({"event": "end", "step": tr.step})
 
 
-def val_record(model, rows, depths, scale, pass_tokens, control, step, event="val"):
+def val_record(model, rows, depths, scale, pass_tokens, control, step, event="val", full_init=False):
     """One val / probe-val log record.
     - Step 0 (the model at init): T = 1 only. Every depth is the stock model bit for bit at init (zero gates, B = 0
       LoRA; tests/test_loop.py), so the deeper columns cost ~40 min of a full val and say nothing; T = 1 is the identity
-      check (equal to the pilot's step-0 T = 1 on the same val).
+      check (equal to the pilot's step-0 T = 1 on the same val). When full_init=True (--init-from warm-start), run all
+      depths to capture the pre-stage baseline.
     - nll_by_T_gates0 (the pre-registered ablation, every gate at 0) is computed at T = 2 only and reported for every
       T >= 2: with the entries returning the anchor, every pass after the first recomputes the same core output, so it
       is the same number at every depth (pilot: identical to the last digit).
@@ -406,7 +455,7 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
       adapter kept (LP.anchor_only_loop), at T = 2. gates0 also removes that adapter, so loop_gain_by_T credits the loop
       with adapter capacity; loop_state_gain_by_T is what the looped state itself is worth."""
     t0 = time.perf_counter()
-    init = step == 0 and event == "val"
+    init = step == 0 and event == "val" and not full_init
     run = [1] if init else depths
     rec = {"event": event, "step": step, "rows": len(rows),
            "nll_by_T": S.val_nll(model, rows, run, scale, batch_tokens=pass_tokens)}
