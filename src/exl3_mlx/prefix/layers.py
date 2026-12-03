@@ -15,6 +15,7 @@ MLX_METAL_GPU_ARCH=applegpu_g16s), rope R0 tables (float64 host math rounded onc
 from __future__ import annotations
 
 import math
+import os
 
 import mlx.core as mx
 import numpy as np
@@ -188,7 +189,8 @@ def attention_row(W: PrefixWeights, h, pre_lag, st: dict):
     else:
         kv_c = mx.zeros((0, c["head_dim"]), dtype=x.dtype)
         sel = mx.zeros((s, 0), dtype=mx.int32)
-    core = core_forward(q, window, kv_c, sel, B.sink, c["sliding_window"], 16)
+    qc = int(os.environ.get("EXL3_QUERY_CHUNK", "16"))
+    core = core_forward(q, window, kv_c, sel, B.sink, c["sliding_window"], qc)
     o = quantize_activation(rope_pos(core, pos, c, compressed=comp, inverse=True).reshape(s, c["o_groups"], -1),
                             "fp8")
     oa = mx.concatenate([B.wo_a[gi](o[:, gi]) for gi in range(c["o_groups"])], axis=-1)
@@ -197,9 +199,11 @@ def attention_row(W: PrefixWeights, h, pre_lag, st: dict):
     return h_mid, attn_pre
 
 
-def indexer_select_any(W: PrefixWeights, query, weights, keys, candidates, query_chunk=16):
+def indexer_select_any(W: PrefixWeights, query, weights, keys, candidates, query_chunk=None):
     """FrozenIndexer.select for an index SOURCE in layers 2..20 (spec sparse.py: fp32 einsum, ReLU, head-weight sum,
     visible = (t+1)//ratio; the candidate source (layer 20) also emits packed candidate blocks)."""
+    if query_chunk is None:
+        query_chunk = int(os.environ.get("EXL3_QUERY_CHUNK", "16"))
     from exl3_mlx.sparse import select_index_scores
     c = W.config
     heads, dim = c["index_n_heads"], c["index_head_dim"]

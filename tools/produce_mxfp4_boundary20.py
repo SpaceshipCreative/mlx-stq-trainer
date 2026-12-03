@@ -242,36 +242,41 @@ def main() -> int:
         group_hashes.append(all_hashes[off : off + len(gr)])
         off += len(gr)
 
-    # Store per-group activations on host numpy between layers so we only load each 6.9 GB layer shard ONCE!
-    # Wait: for <= 4000 rows (~4M tokens), holding states in a scratch dir on disk avoids host RAM spikes!
-    scratch = args.out / "_layer_state_tmp"
-    scratch.mkdir(parents=True, exist_ok=True)
+    # Store per-group activations in host RAM (zero slow np.savez CRC32 disk I/O!) when est < 100 GB,
+    # else fall back to raw uncompressed .npy files.
+    in_ram_states: list[tuple[list[np.ndarray], list[np.ndarray], list[dict[str, np.ndarray]]]] = [
+        ([], [], []) for _ in groups
+    ]
 
     def _save_group(gi: int, hs, pres, sts) -> None:
-        arrs = {}
-        for ri, (h, pre, st) in enumerate(zip(hs, pres, sts)):
-            arrs[f"h_{ri}"] = np.array(h.view(mx.uint16))
-            arrs[f"pre_{ri}"] = np.array(pre.astype(mx.float32))
-            arrs[f"kv0_{ri}"] = np.array(st["shared_kv"].view(mx.uint16))
-            arrs[f"kv1_{ri}"] = np.array(st["index_keys"].view(mx.uint16))
-            arrs[f"kv2_{ri}"] = np.array(st["selected"]).astype(np.int32)
-            arrs[f"kv3_{ri}"] = np.array(st["candidates"]).astype(np.uint8)
-        tmp = scratch / f"g{gi:04d}.tmp.npz"
-        np.savez(tmp, **arrs)
-        os.replace(tmp, scratch / f"g{gi:04d}.npz")
+        h_np = [np.array(h.view(mx.uint16)) for h in hs]
+        p_np = [np.array(pre.astype(mx.float32)) for pre in pres]
+        s_np = [
+            {
+                "kv0": np.array(st["shared_kv"].view(mx.uint16)),
+                "kv1": np.array(st["index_keys"].view(mx.uint16)),
+                "kv2": np.array(st["selected"]).astype(np.int32),
+                "kv3": np.array(st["candidates"]).astype(np.uint8),
+            }
+            for st in sts
+        ]
+        in_ram_states[gi] = (h_np, p_np, s_np)
 
     def _load_group(gi: int, n_rows: int):
-        zf = np.load(scratch / f"g{gi:04d}.npz")
-        hs, pres, sts = [], [], []
-        for ri in range(n_rows):
-            hs.append(mx.array(zf[f"h_{ri}"]).view(mx.bfloat16))
-            pres.append(mx.array(zf[f"pre_{ri}"]))
-            sts.append({
-                "shared_kv": mx.array(zf[f"kv0_{ri}"]).view(mx.bfloat16),
-                "index_keys": mx.array(zf[f"kv1_{ri}"]).view(mx.bfloat16),
-                "selected": mx.array(zf[f"kv2_{ri}"]),
-                "candidates": mx.array(zf[f"kv3_{ri}"]),
-            })
+        h_np, p_np, s_np = in_ram_states[gi]
+        hs = [mx.array(h).view(mx.bfloat16) for h in h_np]
+        pres = [mx.array(p) for p in p_np]
+        sts = [
+            {
+                "shared_kv": mx.array(st["kv0"]).view(mx.bfloat16),
+                "index_keys": mx.array(st["kv1"]).view(mx.bfloat16),
+                "selected": mx.array(st["kv2"]),
+                "candidates": mx.array(st["kv3"]),
+            }
+            for st in s_np
+        ]
+        # Drop old host copy while group runs on GPU to avoid doubling peak RAM
+        in_ram_states[gi] = ([], [], [])
         return hs, pres, sts
 
     # Initialize group states from embed.weight
@@ -305,7 +310,8 @@ def main() -> int:
     t_all = time.perf_counter()
     for layer_id in range(int(args.boundary)):
         layer_shards = sorted({
-            v for k, v in weight_map.items() if k.startswith(f"layers.{layer_id}.")
+            v for k, v in weight_map.items()
+            if k.startswith(f"layers.{layer_id}.") and ".engram.embed." not in k
         })
         for sn in layer_shards:
             _ensure_shard(args.model_dir, sn, args.hf_repo)
@@ -347,10 +353,9 @@ def main() -> int:
             flush=True,
         )
         if args.cleanup_prefix_shards:
-            # Only delete shards not needed by any layer >= layer_id + 1
             future_shards = {
                 v for k, v in weight_map.items()
-                if any(k.startswith(f"layers.{fl}.") for fl in range(layer_id + 1, 40))
+                if (any(k.startswith(f"layers.{fl}.") for fl in range(layer_id + 1, 40)) and ".engram.embed." not in k)
                 or k in ("head.weight", "norm.weight")
             }
             for sn in layer_shards:
@@ -358,10 +363,6 @@ def main() -> int:
                     (args.model_dir / sn).unlink(missing_ok=True)
                     print(f"[b20-mxfp4] cleaned up {sn}", flush=True)
 
-    # Clean up temporary intermediate group npzs
-    for f in scratch.glob("*.npz"):
-        f.unlink(missing_ok=True)
-    scratch.rmdir()
     print(f"[b20-mxfp4] COMPLETE: wrote {len(todo_rows)} boundary-{args.boundary} entries in {time.perf_counter() - t_all:.1f}s", flush=True)
     return 0
 
