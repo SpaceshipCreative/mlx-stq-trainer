@@ -192,9 +192,14 @@ class MlxPrefixWriter:
             arrays["kv2"] = arrays["kv2"][..., :0]
         meta = key_metadata(tokens)
         S = meta["shape"][1]
+        kv_ratio = 2 if int(self.boundary) <= 20 else 1
         for k in NAMES:
-            if tuple(arrays[k].shape[:2]) != (1, S):
-                raise ValueError(f"prefix state {k} does not match the token key")
+            exp_len = (S // kv_ratio) if k in ("kv0", "kv1") else S
+            if tuple(arrays[k].shape[:2]) != (1, exp_len):
+                raise ValueError(
+                    f"prefix state {k} shape {tuple(arrays[k].shape[:2])} != expected (1, {exp_len}) "
+                    f"(boundary={self.boundary}, kv_ratio={kv_ratio})"
+                )
         target = self.dir / entry_name(tokens)
         with self._lock():
             if target.exists():

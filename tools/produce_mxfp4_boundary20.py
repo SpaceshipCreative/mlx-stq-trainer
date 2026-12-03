@@ -159,7 +159,7 @@ def main() -> int:
     for k in all_keys:
         r = z[f"row_{k}"].reshape(-1).astype(np.int64)
         en = entry_name(r)
-        if (args.out / "entries" / f"{en}.receipt.json").is_file():
+        if (args.out / en / "entry.json").is_file():
             skipped += 1
             continue
         todo_keys.append(k)
@@ -190,6 +190,7 @@ def main() -> int:
         host_id=platform.node(),
         producer="mlx-stq",
         producer_class="mlx-mxfp4/cuda",
+        drop_kv2=(int(args.boundary) <= 20),
         start_floor_gb=args.start_floor_gb,
         stop_floor_gb=args.stop_floor_gb,
     )
