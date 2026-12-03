@@ -1565,3 +1565,101 @@ def test_r6_freeze_coda_fused_safe_targets_and_phase_a(tmp_path):
     all_keys = set(ct) | set(dt)
     assert not any(".blocks.25." in k or ".w1." in k or ".w3." in k or ".wo_a." in k for k in all_keys)
     assert any(".wq_b." in k for k in all_keys) and any(".w2." in k for k in all_keys)
+
+
+def test_r6_audit_fixes_rloo_drgrpo_ema_warmup_opdvr_ret_and_old_logp(tmp_path):
+    """Verify verified audit fixes:
+    G: RLOO shrinkage baseline keeps reward_t1_mean active instead of cancelling out.
+    H: Constant Dr.GRPO norm_len eliminates per-sequence length bias.
+    I: Intermediate RL heads are skipped in rltt_sapo; step-0 precompute_old_logp gives rho=1.0.
+    K: EMA warmup decays init weight quickly instead of lingering at 0.985^step.
+    OPDVR+ret: retention rows receive pure T=1 KL anchor without wasting an OPDVR T=3 forward."""
+    # G: RLOO shrinkage baseline
+    adv_shrink = S.counterfactual_depth_advantages(
+        rewards_loop=[1.0, 1.0, 1.0, 1.0],
+        rewards_t1_mean=[0.0, 0.0, 0.0, 0.0],
+        group_ids=["g1", "g1", "g1", "g1"],
+        shrinkage_kappa=1.5,
+    )
+    # b_i = (3*1 + 1.5*0) / 4.5 = 2/3 -> adv_i = +1/3 > 0 (did NOT cancel out!)
+    assert np.allclose(adv_shrink, [1.0 / 3.0] * 4, atol=1e-6)
+    adv_cancel = S.counterfactual_depth_advantages(
+        rewards_loop=[1.0, 1.0, 1.0, 1.0],
+        rewards_t1_mean=[0.0, 0.0, 0.0, 0.0],
+        group_ids=["g1", "g1", "g1", "g1"],
+        shrinkage_kappa=0.0,
+    )
+    assert np.allclose(adv_cancel, [0.0] * 4, atol=1e-6)
+
+    # H: Dr.GRPO constant length normalization vs per-sequence normalization
+    sup, ret = _sft_rows()
+    m = _r6_model(passes=3, entry_swiglu=True, entry_ortho_inj=True, bora_blocks=4, pass_split_b=True)
+    m.stop_id = STOP
+    m.set_loop(m.new_loop())
+    r0 = dict(sup[0])
+    n0 = len(r0["input_ids"]) - int(r0["loss_start"])
+    h, pre = m.final_states([r0], {L: {} for L in m.layers}, 2.0)
+    dh_seq, _, _ = S.rltt_sapo_loss(
+        m, h[0], pre[0], r0["input_ids"], r0["loss_start"],
+        old_logp=np.zeros(n0, np.float32), advantage=1.0, dr_grpo_norm_len=None,
+    )
+    dh_const, _, _ = S.rltt_sapo_loss(
+        m, h[0], pre[0], r0["input_ids"], r0["loss_start"],
+        old_logp=np.zeros(n0, np.float32), advantage=1.0, dr_grpo_norm_len=float(2 * n0),
+    )
+    assert np.allclose(
+        np.array(dh_const.astype(mx.float32), np.float32),
+        0.5 * np.array(dh_seq.astype(mx.float32), np.float32),
+        atol=1e-4,
+    )
+
+    # I: _inter_head returns None for rltt_sapo & precompute_old_logp sets exact LoopModel logprobs
+    sup_rl = []
+    for idx_r, r in enumerate(sup):
+        r2 = dict(r)
+        r2["advantage"] = 0.4 if idx_r % 2 == 0 else -0.4
+        r2["reward"] = 1.0 if idx_r % 2 == 0 else 0.0
+        r2["off_policy"] = (idx_r == 0)
+        sup_rl.append(r2)
+    n_pre = S.precompute_old_logp(m, sup_rl, passes=3, scale=2.0)
+    assert n_pre == len(sup_rl)
+    assert np.all(sup_rl[0]["old_logp"] == 0.0)  # off_policy LUFFY row gets exact zeros
+    assert np.all(sup_rl[1]["old_logp"] < 0.0)   # on-policy row gets exact LoopModel logprobs
+
+    tr_rl = S.LoopSFT(
+        m, sup_rl, ret,
+        S.SFTConfig(
+            steps=2, rows_per_step=2, rows_per_pass=2, stage="rltt_sapo", ret_frac=0.0,
+            deep_sup_weights=(0.25, 0.75), dr_grpo_norm_len=4096.0, rloo_shrinkage_kappa=1.5,
+            ema_decay=0.985, ema_warmup=True, lam_kl=0.05, optimizer="lora_muon",
+            depth_curriculum="0:3=1.0", kl_window=8, kl_topk=16, seed=5,
+        ),
+        tmp_path / "rl_audit", log=lambda r: None,
+    )
+    assert tr_rl._inter_head(sup_rl[:2], 3) is None
+    t_init = {k: v.copy() for k, v in LP.loop_to_tensors(m.loop).items()}
+    rec = tr_rl.train_step()
+    assert np.isfinite(rec["grad_norm"]) and rec["grad_norm"] > 0.0
+    # K: With ema_warmup at step 0, d = 1/10 = 0.1 so EMA moves 90% toward new weights (not 1.5%)
+    t_after = LP.loop_to_tensors(m.loop)
+    moved_k = next(k for k in t_init if not np.allclose(t_init[k], t_after[k]))
+    expected_ema = 0.1 * t_init[moved_k] + 0.9 * t_after[moved_k]
+    assert np.allclose(tr_rl.ema[moved_k], expected_ema, atol=1e-5)
+
+    # OPDVR with ret replay: _compute_opdvr_teachers skips ret rows
+    m_op = _r6_model(passes=3, entry_swiglu=True, entry_ortho_inj=True, bora_blocks=4, pass_split_b=True)
+    m_op.stop_id = STOP
+    m_op.set_loop(m_op.new_loop())
+    tr_op = S.LoopSFT(
+        m_op, sup, ret,
+        S.SFTConfig(
+            steps=2, rows_per_step=2, rows_per_pass=2, stage="opdvr", ret_frac=0.5,
+            opdvr_lam=1.0, lam_kl=0.05, lam_stop=0.05, optimizer="lora_muon",
+            depth_curriculum="0:2=1.0", kl_window=8, kl_topk=16, seed=6,
+        ),
+        tmp_path / "opdvr_ret", log=lambda r: None,
+    )
+    teachers = tr_op._compute_opdvr_teachers([sup[0], ret[0]])
+    assert teachers[0] is not None and teachers[1] is None
+    rec_op = tr_op.train_step()
+    assert np.isfinite(rec_op["grad_norm"])

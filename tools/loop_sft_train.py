@@ -73,6 +73,14 @@ def parse_args(argv=None):
     ap.add_argument("--sapo-tau-pos", type=float, default=1.0)
     ap.add_argument("--sapo-tau-neg", type=float, default=1.05)
     ap.add_argument("--luffy-beta", type=float, default=0.0)
+    ap.add_argument("--dr-grpo-norm-len", type=float, default=0.0,
+                    help="> 0: constant Dr.GRPO normalization length (e.g. 4096) to eliminate sequence-length bias")
+    ap.add_argument("--rloo-shrinkage-kappa", type=float, default=0.0,
+                    help="> 0: leave-one-out shrinkage weight toward reward_t1_mean in counterfactual advantages")
+    ap.add_argument("--ema-warmup", action="store_true",
+                    help="ramp EMA decay min(ema_decay, (1+step)/(10+step)) to eliminate init-weight lag")
+    ap.add_argument("--recompute-old-logp", action="store_true",
+                    help="in stage=rltt_sapo, compute exact step-0 LoopModel old_logp for on-policy rows")
     ap.add_argument("--lam-rld", type=float, default=0.0,
                     help="> 0: Recurrent Loop Dynamics (RLD) soft floor/ceiling weight on inter-pass update ratio")
     ap.add_argument("--rld-floor", type=float, default=0.05)
@@ -386,9 +394,35 @@ def main(argv=None):
         lam_redi=a.lam_redi, redi_clip=a.redi_clip,
         stage=a.stage, opdvr_lam=a.opdvr_lam,
         sapo_tau_pos=a.sapo_tau_pos, sapo_tau_neg=a.sapo_tau_neg,
-        luffy_beta=a.luffy_beta, gora_probe_steps=a.gora_probe_steps,
+        luffy_beta=a.luffy_beta, dr_grpo_norm_len=a.dr_grpo_norm_len,
+        rloo_shrinkage_kappa=a.rloo_shrinkage_kappa, ema_warmup=a.ema_warmup,
+        recompute_old_logp=a.recompute_old_logp, gora_probe_steps=a.gora_probe_steps,
         phase_a_steps=a.phase_a_steps, phase_a_gate_lr_mult=a.phase_a_gate_lr_mult,
     )
+    if a.stage == "rltt_sapo" and a.recompute_old_logp:
+        olp_cache = out / "old_logp_step0.npz"
+        if a.resume and olp_cache.is_file():
+            sm = np.load(olp_cache)
+            loaded_n = 0
+            for idx_r, r in enumerate(sup):
+                k = f"r_{idx_r}"
+                if k in sm:
+                    r["old_logp"] = np.asarray(sm[k], dtype=np.float32)
+                    loaded_n += 1
+            log({"event": "recompute_old_logp", "cached": True, "rows": loaded_n})
+        else:
+            t_olp = time.perf_counter()
+            n_olp = S.precompute_old_logp(
+                model, sup, passes=a.max_train_passes, scale=a.scale,
+                batch=a.rows_per_pass, batch_tokens=a.pass_tokens,
+            )
+            np.savez(
+                olp_cache,
+                **{f"r_{idx_r}": np.asarray(r["old_logp"], dtype=np.float32)
+                   for idx_r, r in enumerate(sup) if r.get("old_logp") is not None},
+            )
+            log({"event": "recompute_old_logp", "cached": False, "rows": n_olp,
+                 "t_s": time.perf_counter() - t_olp})
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
     if a.resume:
         tr.load(a.resume)

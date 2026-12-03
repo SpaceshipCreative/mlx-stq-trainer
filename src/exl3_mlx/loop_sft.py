@@ -104,6 +104,10 @@ class SFTConfig:
     sapo_tau_pos: float = 1.0
     sapo_tau_neg: float = 1.05
     luffy_beta: float = 0.0
+    dr_grpo_norm_len: float = 0.0  # > 0: constant length divisor for Dr.GRPO (eliminates length bias)
+    rloo_shrinkage_kappa: float = 0.0  # > 0: leave-one-out shrinkage toward T=1 baseline in counterfactual_depth_advantages
+    ema_warmup: bool = False  # True: ramp EMA decay min(ema_decay, (1+step)/(10+step)) to avoid init-weight bias
+    recompute_old_logp: bool = False  # True: compute exact step-0 LoopModel old_logp for on-policy RLTT rows
     gora_probe_steps: int = 0
     phase_a_steps: int = 0
     phase_a_gate_lr_mult: float = 0.0
@@ -310,23 +314,42 @@ def opdvr_cross_loop_loss(model, h, pre, ids, loss_start, *, teacher_idx, teache
     return dh, dpre, {"opdvr_mean": tot_rkl, "n": len(rel_arr)}
 
 
-def counterfactual_depth_advantages(rewards_loop, rewards_t1_mean, *, group_ids=None):
-    """Dr.GRPO counterfactual depth-lift advantages: R_eff = R(T>=2) - R_bar(T=1), centered per group WITHOUT std
-    division (eliminating difficulty/length bias)."""
+def counterfactual_depth_advantages(rewards_loop, rewards_t1_mean, *, group_ids=None,
+                                    shrinkage_kappa: float = 0.0):
+    """Dr.GRPO counterfactual depth-lift advantages without std division.
+    When shrinkage_kappa > 0 and group size G > 1, uses an unbiased leave-one-out shrinkage baseline:
+        b_i = (sum_{j != i} r_j + kappa * r_t1_i) / (G - 1 + kappa),  adv_i = r_i - b_i
+    so the measured T=1 baseline genuinely informs the advantage instead of cancelling out of group-mean centering."""
     rl = np.asarray(rewards_loop, dtype=np.float64)
     rt1 = np.asarray(rewards_t1_mean, dtype=np.float64)
-    r_eff = rl - rt1
+    kappa = max(0.0, float(shrinkage_kappa))
     if group_ids is None:
-        return (r_eff - np.mean(r_eff)).astype(np.float32) if len(r_eff) > 1 else r_eff.astype(np.float32)
-    adv = np.zeros_like(r_eff, dtype=np.float64)
+        if len(rl) <= 1:
+            return (rl - rt1).astype(np.float32)
+        if kappa > 0.0:
+            tot = float(np.sum(rl))
+            g_n = len(rl)
+            b = (tot - rl + kappa * rt1) / float(g_n - 1 + kappa)
+            return (rl - b).astype(np.float32)
+        r_eff = rl - rt1
+        return (r_eff - np.mean(r_eff)).astype(np.float32)
+    adv = np.zeros_like(rl, dtype=np.float64)
     gids = list(group_ids)
     for g in set(gids):
         idx = [i for i, x in enumerate(gids) if x == g]
         if len(idx) > 1:
-            mu = float(np.mean(r_eff[idx]))
-            adv[idx] = r_eff[idx] - mu
+            if kappa > 0.0:
+                sub_r = rl[idx]
+                sub_t1 = rt1[idx]
+                tot = float(np.sum(sub_r))
+                g_n = len(idx)
+                b = (tot - sub_r + kappa * sub_t1) / float(g_n - 1 + kappa)
+                adv[idx] = sub_r - b
+            else:
+                r_eff = rl[idx] - rt1[idx]
+                adv[idx] = r_eff - float(np.mean(r_eff))
         else:
-            adv[idx] = r_eff[idx]
+            adv[idx] = rl[idx] - rt1[idx]
     return adv.astype(np.float32)
 
 
@@ -813,11 +836,14 @@ class LoopSFT:
         )
 
     def _compute_opdvr_teachers(self, rows):
-        """Resolve per-row (rel, idx, lp) from precomputed fields or deeper T=max(3, spec.passes) forward."""
+        """Resolve per-row (rel, idx, lp) from precomputed fields or deeper T=max(3, spec.passes) forward.
+        Retention rows (kind='ret') are skipped so they receive pure T=1 KL / stop-guard replay."""
         cfg, m = self.cfg, self.m
         out = [None] * len(rows)
         need = []
         for i, r in enumerate(rows):
+            if r.get("kind", "sup") == "ret":
+                continue
             if r.get("teacher_topk_idx") is not None and r.get("teacher_topk_lp") is not None:
                 o = row_objective(r, cfg)
                 rel = np.asarray(r.get("teacher_topk_rel", o["rel"]), np.int64)
@@ -854,54 +880,92 @@ class LoopSFT:
             ids, ls, n, sup = r["input_ids"], o["ls"], o["n"], o["sup"]
 
             if cfg.stage == "opdvr":
-                rel_t, idx_t, lp_t = opdvr_teachers[i]
-                dh, dpre, oinfo = opdvr_cross_loop_loss(
-                    m, h, pre, ids, ls, teacher_idx=idx_t, teacher_lp=lp_t, rel=rel_t,
-                    token_w=r.get("opdvr_token_w"), weight=float(cfg.opdvr_lam),
-                )
-                kl_mean = 0.0
-                if cfg.lam_kl > 0 and teacher is not None:
+                if not sup or opdvr_teachers is None or opdvr_teachers[i] is None:
+                    dh, dpre = mx.zeros_like(h), mx.zeros_like(pre)
+                    oinfo = {"opdvr_mean": 0.0, "n": 0}
+                else:
+                    rel_t, idx_t, lp_t = opdvr_teachers[i]
+                    dh, dpre, oinfo = opdvr_cross_loop_loss(
+                        m, h, pre, ids, ls, teacher_idx=idx_t, teacher_lp=lp_t, rel=rel_t,
+                        token_w=r.get("opdvr_token_w"), weight=float(cfg.opdvr_lam),
+                    )
+                kl_mean, stop_mean = 0.0, 0.0
+                thinks = bool(o["spans"])
+                guard = cfg.lam_stop > 0 and thinks and self.stop_id is not None and teacher is not None
+                want_kl = cfg.lam_kl > 0 and teacher is not None
+                if want_kl or guard:
                     rel = o["rel"]
-                    idx, lp, _ = LP.teacher_topk(m, teacher[0], teacher[1], rel + ls - 1, k=cfg.kl_topk)
-                    kl = {"rel": rel, "idx": idx, "lp": lp, "w": cfg.lam_kl * (0.5 if sup else 1.0)}
-                    dh_k, dp_k, kinfo = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=np.zeros(n, np.float32), kl=kl)
+                    pos = np.arange(n) if guard else rel
+                    idx, lp, ex = LP.teacher_topk(
+                        m, teacher[0], teacher[1], pos + ls - 1, k=cfg.kl_topk,
+                        extra_ids=(self.stop_id,) if guard else (),
+                    )
+                    kl = None
+                    if want_kl:
+                        sel = mx.array(np.searchsorted(pos, rel).astype(np.int32))
+                        kl = {"rel": rel, "idx": idx[sel], "lp": lp[sel], "w": cfg.lam_kl * (0.5 if sup else 1.0)}
+                    stop = {"id": self.stop_id, "mask": o["stop_mask"], "ref": ex[:, 0], "w": cfg.lam_stop} if guard else None
+                    dh_k, dp_k, kinfo = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=np.zeros(n, np.float32), kl=kl, stop=stop)
                     dh, dpre = dh + dh_k, dpre + dp_k
                     kl_mean = kinfo["kl_mean"]
+                    stop_mean = kinfo["stop_mean"]
                 metrics.append({"kind": r.get("kind", "sup"), "ce": oinfo["opdvr_mean"], "opdvr": oinfo["opdvr_mean"],
-                                "kl": kl_mean, "stop": 0.0, "tokens": len(ids) - 1, "sup_tokens": o["n_sup"],
+                                "kl": kl_mean, "stop": stop_mean, "tokens": len(ids) - 1, "sup_tokens": o["n_sup"],
                                 "depth": eff_depth})
                 return dh, dpre, {}
 
             if cfg.stage == "rltt_sapo":
-                adv = float(advantages[i]) if advantages is not None else float(r.get("advantage", 0.0))
-                olp = r.get("old_logp")
-                if olp is None and teacher is not None:
-                    t_ids = np.asarray(ids[ls:], np.int32)
-                    _, _, _, nll_0, _ = LP.teacher_stats(
-                        m, teacher[0], teacher[1], np.arange(n) + ls - 1,
-                        target_ids=t_ids, want_topk=False, want_entropy=False,
+                if not sup:
+                    dh, dpre = mx.zeros_like(h), mx.zeros_like(pre)
+                    rinfo = {"rltt_sapo": 0.0, "advantage": 0.0}
+                    adv = 0.0
+                else:
+                    adv = float(advantages[i]) if advantages is not None else float(r.get("advantage", 0.0))
+                    off_p = bool(r.get("off_policy", False))
+                    olp = r.get("old_logp")
+                    if olp is None and off_p:
+                        olp = np.zeros(n, dtype=np.float32)
+                    elif olp is None and teacher is not None:
+                        t_ids = np.asarray(ids[ls:], np.int32)
+                        _, _, _, nll_0, _ = LP.teacher_stats(
+                            m, teacher[0], teacher[1], np.arange(n) + ls - 1,
+                            target_ids=t_ids, want_topk=False, want_entropy=False,
+                        )
+                        olp = -nll_0
+                    elif olp is None:
+                        olp = np.zeros(n, dtype=np.float32)
+                    mask = r.get("loss_mask")
+                    norm_len = float(cfg.dr_grpo_norm_len) if float(cfg.dr_grpo_norm_len) > 0.0 else None
+                    dh, dpre, rinfo = rltt_sapo_loss(
+                        m, h, pre, ids, ls, old_logp=olp, advantage=adv, mask=mask,
+                        tau_pos=cfg.sapo_tau_pos, tau_neg=cfg.sapo_tau_neg,
+                        luffy_beta=cfg.luffy_beta, off_policy=off_p,
+                        dr_grpo_norm_len=norm_len,
+                        weight=float(w_final),
                     )
-                    olp = -nll_0
-                elif olp is None:
-                    olp = np.zeros(n, dtype=np.float32)
-                mask = r.get("loss_mask")
-                dh, dpre, rinfo = rltt_sapo_loss(
-                    m, h, pre, ids, ls, old_logp=olp, advantage=adv, mask=mask,
-                    tau_pos=cfg.sapo_tau_pos, tau_neg=cfg.sapo_tau_neg,
-                    luffy_beta=cfg.luffy_beta, off_policy=bool(r.get("off_policy", False)),
-                    weight=float(w_final),
-                )
-                kl_mean = 0.0
-                if cfg.lam_kl > 0 and teacher is not None:
+                kl_mean, stop_mean = 0.0, 0.0
+                thinks = bool(o["spans"])
+                guard = cfg.lam_stop > 0 and thinks and self.stop_id is not None and teacher is not None
+                want_kl = cfg.lam_kl > 0 and teacher is not None
+                if want_kl or guard:
                     rel = o["rel"]
-                    idx, lp, _ = LP.teacher_topk(m, teacher[0], teacher[1], rel + ls - 1, k=cfg.kl_topk)
-                    kl = {"rel": rel, "idx": idx, "lp": lp, "w": cfg.lam_kl}
-                    dh_k, dp_k, kinfo = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=np.zeros(n, np.float32), kl=kl)
+                    pos = np.arange(n) if guard else rel
+                    idx, lp, ex = LP.teacher_topk(
+                        m, teacher[0], teacher[1], pos + ls - 1, k=cfg.kl_topk,
+                        extra_ids=(self.stop_id,) if guard else (),
+                    )
+                    kl = None
+                    if want_kl:
+                        sel = mx.array(np.searchsorted(pos, rel).astype(np.int32))
+                        kl = {"rel": rel, "idx": idx[sel], "lp": lp[sel], "w": cfg.lam_kl}
+                    stop = {"id": self.stop_id, "mask": o["stop_mask"], "ref": ex[:, 0], "w": cfg.lam_stop} if guard else None
+                    dh_k, dp_k, kinfo = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=np.zeros(n, np.float32), kl=kl, stop=stop)
                     dh, dpre = dh + dh_k, dpre + dp_k
                     kl_mean = kinfo["kl_mean"]
+                    stop_mean = kinfo["stop_mean"]
                 metrics.append({"kind": r.get("kind", "sup"), "ce": rinfo["rltt_sapo"],
                                 "rltt_sapo": rinfo["rltt_sapo"], "advantage": adv,
-                                "kl": kl_mean, "stop": 0.0, "tokens": len(ids) - 1, "sup_tokens": o["n_sup"],
+                                "kl": kl_mean, "stop": stop_mean, "tokens": len(ids) - 1, "sup_tokens": o["n_sup"],
                                 "depth": eff_depth})
                 return dh, dpre, {}
 
@@ -1005,7 +1069,8 @@ class LoopSFT:
 
     def _inter_head(self, rows, depth, *, famo_w=None, advantages=None):
         cfg, m = self.cfg, self.m
-        if not cfg.deep_sup_weights or depth < 3 or cfg.control or cfg.stage == "opdvr":
+        # Intermediate passes lack per-pass teacher / old_logp, so skip deep supervision in OPDVR and RLTT+SAPO.
+        if not cfg.deep_sup_weights or depth < 3 or cfg.control or cfg.stage in ("opdvr", "rltt_sapo"):
             return None
         ds_sched = deep_sup_schedule(cfg.deep_sup_weights, depth)
         fw = famo_w or {}
@@ -1014,18 +1079,6 @@ class LoopSFT:
             w_p = float(ds_sched.get(p_idx, 0.0))
             r = rows[i]
             o = row_objective(r, cfg)
-            if cfg.stage == "rltt_sapo":
-                adv = float(advantages[i]) if advantages is not None else float(r.get("advantage", 0.0))
-                olp = r.get("old_logp")
-                if olp is None:
-                    olp = np.zeros(o["n"], dtype=np.float32)
-                dh, dpre, _ = rltt_sapo_loss(
-                    m, h, pre, r["input_ids"], o["ls"], old_logp=olp, advantage=adv,
-                    mask=r.get("loss_mask"), tau_pos=cfg.sapo_tau_pos, tau_neg=cfg.sapo_tau_neg,
-                    luffy_beta=cfg.luffy_beta, off_policy=bool(r.get("off_policy", False)),
-                    weight=w_p,
-                )
-                return dh, dpre, {}
             ce_mult = fw.get("ce_t2" if p_idx <= 1 else "ce_t3", 1.0)
             ce_w = (o["ce_w"] * np.float32(w_p * ce_mult)).astype(np.float32)
             dh, dpre, _ = LP.head_ce_kl(m, h, pre, r["input_ids"], o["ls"], ce_w=ce_w)
@@ -1058,12 +1111,15 @@ class LoopSFT:
                 opdvr_teachers = self._compute_opdvr_teachers(rows) if cfg.stage == "opdvr" else None
                 advantages = None
                 if cfg.stage == "rltt_sapo":
-                    if any("reward" in r for r in rows):
+                    if all(r.get("advantage") is not None for r in rows):
+                        advantages = np.asarray([float(r["advantage"]) for r in rows], dtype=np.float32)
+                    elif any("reward" in r for r in rows):
                         gids = [r.get("group_id") for r in rows] if any("group_id" in r for r in rows) else None
                         advantages = counterfactual_depth_advantages(
                             [float(r.get("reward", 0.0)) for r in rows],
                             [float(r.get("reward_t1_mean", 0.0)) for r in rows],
                             group_ids=gids,
+                            shrinkage_kappa=cfg.rloo_shrinkage_kappa,
                         )
                     else:
                         advantages = np.asarray([float(r.get("advantage", 0.0)) for r in rows], dtype=np.float32)
@@ -1123,7 +1179,11 @@ class LoopSFT:
                 group_of=group_of, wd_of=wd_of, clip=cfg.clip, clip_of=clip_of,
             )
         if self.ema is not None:
-            d = np.float32(cfg.ema_decay)
+            d_val = float(cfg.ema_decay)
+            if cfg.ema_warmup:
+                eff_step = max(0, self.step - int(cfg.phase_a_steps))
+                d_val = min(d_val, (1.0 + eff_step) / (10.0 + eff_step))
+            d = np.float32(d_val)
             one_m_d = np.float32(1.0) - d
             for k in new:
                 self.ema[k] = (d * self.ema[k] + one_m_d * new[k]).astype(np.float32)
@@ -1252,6 +1312,40 @@ class LoopSFT:
                 self.log({"event": "ckpt", "step": self.step, "dir": str(self.save())})
             if on_step:
                 on_step(rec)
+
+
+def precompute_old_logp(model, rows, *, passes, scale=2.0, batch=2, batch_tokens=0, only_missing=False):
+    """Compute exact per-token log p(y_t | x, y_{<t}) under the current LoopModel weights for RLTT+SAPO.
+    On-policy supervised rows are evaluated under the initial LoopModel (zero vLLM/MLX drift so rho=1.0 at step 0);
+    off-policy LUFFY rows get zeros (pi_off = 1, matching LUFFY probability shaping)."""
+    none = {L: {} for L in model.layers}
+    keep = model.passes
+    by_depth = {}
+    count = 0
+    for r in rows:
+        if r.get("kind", "sup") == "ret":
+            continue
+        if only_missing and r.get("old_logp") is not None:
+            continue
+        n = len(r["input_ids"]) - int(r["loss_start"])
+        if bool(r.get("off_policy", False)):
+            r["old_logp"] = np.zeros(n, dtype=np.float32)
+            count += 1
+            continue
+        d = int(r.get("rollout_passes") or passes)
+        by_depth.setdefault(d, []).append(r)
+    if not by_depth:
+        return count
+    try:
+        for d, group_rows in by_depth.items():
+            model.passes = d
+            for grp in pass_groups(group_rows, batch, batch_tokens):
+                for r, lp in zip(grp, model.logprobs_batched(grp, none, scale)):
+                    r["old_logp"] = np.asarray(lp, dtype=np.float32)
+                    count += 1
+    finally:
+        model.passes = keep
+    return count
 
 
 def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_tokens=0, ablate=None):
