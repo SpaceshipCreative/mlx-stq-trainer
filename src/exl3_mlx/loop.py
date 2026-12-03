@@ -232,6 +232,25 @@ def parse_lora_ranks(raw):
     return tuple(sorted(d.items()))
 
 
+def parse_layer_ids(layers):
+    """Parse layer IDs from '38,39', '38-39', or an iterable of ints -> sorted unique tuple[int, ...]."""
+    if not layers:
+        return ()
+    if isinstance(layers, str):
+        out = set()
+        for part in layers.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                lo, hi = (int(x.strip()) for x in part.split("-", 1))
+                out.update(range(lo, hi + 1))
+            else:
+                out.add(int(part))
+        return tuple(sorted(out))
+    return tuple(sorted({int(x) for x in layers}))
+
+
 # ---------------------------------------------------------------------------------------------------------------- spec
 @dataclass(frozen=True)
 class LoopSpec:
@@ -265,6 +284,7 @@ class LoopSpec:
     loop_mlp_dim: int = 0
     use_q_temp: bool = False
     use_layerscale_p: bool = False
+    freeze_coda_layers: tuple[int, ...] = ()
     preset: str | None = None
 
     def __post_init__(self):
@@ -300,6 +320,7 @@ class LoopSpec:
         object.__setattr__(self, "loop_mlp_dim", int(self.loop_mlp_dim))
         object.__setattr__(self, "use_q_temp", bool(self.use_q_temp))
         object.__setattr__(self, "use_layerscale_p", bool(self.use_layerscale_p))
+        object.__setattr__(self, "freeze_coda_layers", parse_layer_ids(self.freeze_coda_layers))
         object.__setattr__(self, "preset", None if self.preset is None else str(self.preset).lower().strip())
 
     @property
@@ -342,6 +363,7 @@ class LoopSpec:
             or self.loop_mlp_dim > 0
             or self.use_q_temp
             or self.use_layerscale_p
+            or bool(self.freeze_coda_layers)
             or self.preset is not None
         )
 
@@ -364,6 +386,10 @@ class LoopSpec:
         if not self.core or any(L not in layers for L in self.core):
             raise ValueError(f"core {self.core_start}..{self.core_end - 1} must lie inside the trained layers {layers}")
         return self
+
+    def active_coda(self, coda):
+        frozen = set(self.freeze_coda_layers)
+        return tuple(int(L) for L in coda if int(L) not in frozen)
 
     def split(self, layers):
         layers = tuple(int(L) for L in layers)
@@ -406,6 +432,7 @@ class LoopSpec:
             "loop_mlp_dim": int(self.loop_mlp_dim),
             "use_q_temp": bool(self.use_q_temp),
             "use_layerscale_p": bool(self.use_layerscale_p),
+            "freeze_coda_layers": list(self.freeze_coda_layers),
             "preset": self.preset,
         })
         return base
@@ -418,7 +445,7 @@ class LoopSpec:
             "router_bias", "per_pass_router_bias", "router_lora_rank", "router_lora_scale",
             "iter_adaln", "mhc_deltas", "indexer_lora_rank", "tau_lora_scale", "halt_probe",
             "entry_swiglu", "entry_ortho_inj", "bora_blocks", "pass_split_b", "router_pass_split_b",
-            "loop_mlp_dim", "use_q_temp", "use_layerscale_p", "preset",
+            "loop_mlp_dim", "use_q_temp", "use_layerscale_p", "freeze_coda_layers", "preset",
         )
         return cls(**{k: d[k] for k in keys if k in d})
 
@@ -759,18 +786,19 @@ def init_loop(spec, lora, hidden, hc_mult=4, *, weights=None, coda=(), sites=Non
             raise ValueError("stem mode needs the layer weights to size its LoRA")
         eff_sites = spec.effective_targets if sites is None else parse_targets(sites)
         ranks_map = spec.lora_ranks_dict
+        coda_active = spec.active_coda(coda)
         core_l = init_lora_any(weights, spec.core, eff_sites, int(spec.lora_rank), int(spec.seed) + 1,
                                lora_ranks=ranks_map, bora_blocks=int(spec.bora_blocks),
                                pass_split_b=bool(spec.pass_split_b), passes=int(spec.passes))
-        coda_l = init_lora_any(weights, tuple(coda), eff_sites, int(spec.lora_rank), int(spec.seed) + 2,
+        coda_l = init_lora_any(weights, coda_active, eff_sites, int(spec.lora_rank), int(spec.seed) + 2,
                                lora_ranks=ranks_map, bora_blocks=int(spec.bora_blocks),
                                pass_split_b=False, passes=int(spec.passes))
         if spec.has_v2_options:
             core_v2 = _init_v2_layer_hooks(weights, spec.core, spec, is_core=True, seed=int(spec.seed) + 3)
-            coda_v2 = _init_v2_layer_hooks(weights, tuple(coda), spec, is_core=False, seed=int(spec.seed) + 4)
+            coda_v2 = _init_v2_layer_hooks(weights, coda_active, spec, is_core=False, seed=int(spec.seed) + 4)
             for L in spec.core:
                 core_l[L].update(core_v2[L])
-            for L in coda:
+            for L in coda_active:
                 coda_l[L].update(coda_v2[L])
         loop["core_lora"] = core_l
         loop["coda_lora"] = coda_l
@@ -1756,6 +1784,8 @@ class LoopModel(T.Model):
         if self.stem:
             part = "core" if role == "core" else "coda"
             orig = self.loop[f"{part}_lora"].get(L, {})
+            if not orig or not g:
+                return
             if role == "core" and orig:
                 q = self._q(p) if p > 0 else 1
                 gm = {}

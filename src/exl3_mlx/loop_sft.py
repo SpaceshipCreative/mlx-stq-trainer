@@ -105,6 +105,8 @@ class SFTConfig:
     sapo_tau_neg: float = 1.05
     luffy_beta: float = 0.0
     gora_probe_steps: int = 0
+    phase_a_steps: int = 0
+    phase_a_gate_lr_mult: float = 0.0
 
     def __post_init__(self):
         self.deep_sup_weights = parse_deep_sup_weights(self.deep_sup_weights)
@@ -418,7 +420,7 @@ def gora_allocate_ranks(model, rows, *, probe_steps: int = 4, scale: float = 2.0
     if not rows:
         raise ValueError("gora_allocate_ranks requires at least one probe row")
     spec = model.spec
-    adapted = tuple(model.core) + tuple(model.coda)
+    adapted = tuple(model.core) + tuple(spec.active_coda(model.coda))
     sites = spec.effective_targets
     cost_per_r = {
         L: _layer_lora_params_per_rank(
@@ -626,10 +628,16 @@ def sample_depth(rng, max_train_passes, t2_prob):
     return 2 if r < p2 else (3 if r < p3 else rng.randint(4, max_train_passes))
 
 
-def lr_groups(cfg, mult):
+def lr_groups(cfg, mult, *, step=None):
+    in_phase_a = int(cfg.phase_a_steps) > 0 and step is not None and int(step) < int(cfg.phase_a_steps)
+    gate_mult = (float(cfg.phase_a_gate_lr_mult) if (in_phase_a and float(cfg.phase_a_gate_lr_mult) > 0.0)
+                 else float(cfg.gate_lr_mult))
+
     def lr_of(k):
+        if in_phase_a and (k.startswith("loop.core.") or k.startswith("loop.coda.")):
+            return 0.0
         if LP.is_gate_key(k):
-            return cfg.lr * cfg.gate_lr_mult * mult
+            return cfg.lr * gate_mult * mult
         if LP.is_router_or_adaln_key(k):
             base = cfg.router_lr if cfg.router_lr > 0 else (cfg.lr if k.startswith("loop.halt.") else cfg.lora_lr)
             return base * mult
@@ -639,7 +647,11 @@ def lr_groups(cfg, mult):
             return cfg.lora_lr * cfg.lora_b_lr_mult * mult
         return cfg.lora_lr * mult
 
-    wd_of = lambda k: 0.0 if LP.is_no_wd_key(k) else cfg.wd  # noqa: E731
+    def wd_of(k):
+        if in_phase_a and (k.startswith("loop.core.") or k.startswith("loop.coda.")):
+            return 0.0
+        return 0.0 if LP.is_no_wd_key(k) else cfg.wd
+
     return lr_of, wd_of
 
 
@@ -1083,7 +1095,12 @@ class LoopSFT:
             m.lam_router_div = 0.0
             m.lam_rld = 0.0
         mult = LP.cosine_lr(self.step, cfg.steps, cfg.warmup_frac, cfg.min_lr_ratio)
-        lr_of, wd_of = lr_groups(cfg, mult)
+        in_phase_a = int(cfg.phase_a_steps) > 0 and self.step < int(cfg.phase_a_steps)
+        lr_of, wd_of = lr_groups(cfg, mult, step=self.step)
+        if in_phase_a:
+            for k in list(acc):
+                if k.startswith("loop.core.") or k.startswith("loop.coda."):
+                    acc[k] = np.zeros_like(acc[k])
         params = LP.loop_to_tensors(m.loop)
         sq = {"entry": 0.0, "lora": 0.0}
         for k, v in acc.items():

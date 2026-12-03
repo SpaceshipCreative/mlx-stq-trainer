@@ -1483,3 +1483,85 @@ def test_loop_sft_train_init_from_and_opdvr_npz(tmp_path):
     assert r["teacher_topk_lp"].shape == (3, 4) and r["teacher_topk_lp"].dtype == np.float32
     assert np.array_equal(r["teacher_topk_rel"], np.array([0, 1, 2], dtype=np.int64))
     assert np.allclose(r["old_logp"], np.array([-0.4, -0.5, -0.6], dtype=np.float32))
+
+
+def test_r6_freeze_coda_fused_safe_targets_and_phase_a(tmp_path):
+    """Verify freeze_coda_layers (e.g. L38-39), 5 fused-safe targets {wq_a,wkv,wq_b,wo_b,w2}, and Phase A warmup."""
+    import loop_export_sushi as X
+
+    kw = LP.preset_spec_kwargs("53m")
+    kw["targets"] = ("wq_a", "wkv", "wq_b", "wo_b", "w2")
+    kw["freeze_coda_layers"] = (25,)
+    kw["lora_ranks"] = "22-23:4,24:6"
+    kw["entry_rank"] = 4
+    kw["router_lora_rank"] = 2
+    kw["indexer_lora_rank"] = 2
+    kw["bora_blocks"] = 2
+    kw["loop_mlp_dim"] = 4
+
+    # Build a synthetic model with 2 coda layers (24, 25) where layer 25 is frozen
+    cfg_m = dict(CFG, hidden_size=D)
+    weights = {}
+    for i, L in enumerate((21, 22, 23, 24, 25)):
+        W = SynthW(seed=10 + i)
+        W.config = cfg_m
+        W.layer = L
+        W.seed = i
+        weights[L] = W
+    g = np.random.default_rng(99)
+    head = mx.array((0.05 * g.standard_normal((V, D))).astype(np.float32)).astype(mx.bfloat16)
+    norm = mx.ones(D)
+
+    def load_row(entry, n, comp=None):
+        h, pre, st, _, _ = _inputs(int(entry), s=n)
+        return h, pre, st
+
+    spec = LP.LoopSpec(22, 24, passes=3, lora_mode="stem", seed=4242, **kw)
+    m = LP.LoopModel.from_parts(
+        spec, cfg=cfg_m, layers=(21, 22, 23, 24, 25), weights=weights, head=head, norm=norm, load_row=load_row,
+    )
+    m.stop_id = STOP
+    m.set_loop(m.new_loop())
+
+    # Layer 25 must have zero coda parameters
+    assert list(m.loop["coda_lora"].keys()) == [24]
+    t0 = {k: v.copy() for k, v in LP.loop_to_tensors(m.loop).items()}
+    assert not any(".blocks.25." in k for k in t0)
+    assert not any(".w1." in k or ".w3." in k or ".wo_a." in k for k in t0)
+    assert any(".wq_b." in k for k in t0) and any(".w2." in k for k in t0)
+
+    # GoRA must skip frozen coda layer 25
+    sup, ret = _sft_rows()
+    ranks, _ = S.gora_allocate_ranks(m, sup[:1], probe_steps=1, scale=2.0, min_rank=4, max_rank=8, rank_step=4)
+    assert 25 not in ranks and 24 in ranks
+
+    # Phase A (step 0): entry updates, all core/coda stay bitwise unchanged; Phase B (step 1): core/coda update
+    cfg = S.SFTConfig(
+        steps=2, rows_per_step=2, rows_per_pass=2, max_train_passes=3,
+        lr=1e-2, gate_lr_mult=3.0, phase_a_steps=1, phase_a_gate_lr_mult=15.0,
+        lora_lr=3e-3, lora_b_lr_mult=10.0, router_lr=5e-3,
+        kl_window=8, kl_topk=16, lam_kl=0.1, deep_sup_weights=(0.25, 0.75),
+        ema_decay=0.9, optimizer="lora_muon", depth_curriculum="0:3=1.0", seed=11,
+    )
+    tr = S.LoopSFT(m, sup, ret, cfg, tmp_path / "run_coda2", log=lambda r: None)
+    tr.train_step()
+    t1 = LP.loop_to_tensors(m.loop)
+    assert any(not np.array_equal(t0[k], t1[k]) for k in t0 if k.startswith("loop.entry."))
+    for k in t0:
+        if k.startswith("loop.core.") or k.startswith("loop.coda."):
+            assert np.array_equal(t0[k], t1[k]), f"Phase A unexpectedly modified {k}"
+
+    tr.train_step()
+    t2 = LP.loop_to_tensors(m.loop)
+    assert any(not np.array_equal(t1[k], t2[k]) for k in t1 if k.startswith("loop.core."))
+    assert any(not np.array_equal(t1[k], t2[k]) for k in t1 if k.startswith("loop.coda."))
+
+    ckpt = tr.save()
+    out_dir = tmp_path / "export_coda2"
+    meta = X.export(ckpt, out_dir, ema=True)
+    assert meta["coda"] == [24]
+    ct = T.load_tensors(out_dir / "core" / "adapter.safetensors")
+    dt = T.load_tensors(out_dir / "coda" / "adapter.safetensors")
+    all_keys = set(ct) | set(dt)
+    assert not any(".blocks.25." in k or ".w1." in k or ".w3." in k or ".wo_a." in k for k in all_keys)
+    assert any(".wq_b." in k for k in all_keys) and any(".w2." in k for k in all_keys)

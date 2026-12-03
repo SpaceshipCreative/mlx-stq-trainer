@@ -118,6 +118,12 @@ def parse_args(argv=None):
                     help="enable per-pass Q-temperature (blocks.{L}.attn.p{q}.q_temp) on core layers")
     ap.add_argument("--use-layerscale-p", action="store_true", default=None,
                     help="enable per-pass LayerScale_p (blocks.{L}.p{q}.layerscale) on core layers")
+    ap.add_argument("--freeze-coda-layers", default="",
+                    help="comma-separated coda layer IDs to keep completely frozen, e.g. '38,39' (coda=L36-37 only)")
+    ap.add_argument("--phase-a-steps", type=int, default=0,
+                    help="> 0: Phase A entry-only warmup steps (freeze core/coda LoRA while opening entry gates)")
+    ap.add_argument("--phase-a-gate-lr-mult", type=float, default=0.0,
+                    help="> 0: override --gate-lr-mult during Phase A entry-only warmup")
     ap.add_argument("--router-bias", action="store_true", default=None,
                     help="enable zero-init MoE router bias adaptation on core & coda")
     ap.add_argument("--shared-router-bias", action="store_true",
@@ -294,6 +300,8 @@ def build_spec_from_args(a):
     kw["entry_gs_bias"] = a.entry_gs_bias
     kw["sinkhorn_iters"] = a.sinkhorn_iters
     kw["router_lora_scale"] = a.router_lora_scale
+    if a.freeze_coda_layers:
+        kw["freeze_coda_layers"] = a.freeze_coda_layers
     return LP.LoopSpec(lo, hi + 1, passes=a.max_train_passes, lora_mode="stem", seed=a.seed + 4242, **kw)
 
 
@@ -379,6 +387,7 @@ def main(argv=None):
         stage=a.stage, opdvr_lam=a.opdvr_lam,
         sapo_tau_pos=a.sapo_tau_pos, sapo_tau_neg=a.sapo_tau_neg,
         luffy_beta=a.luffy_beta, gora_probe_steps=a.gora_probe_steps,
+        phase_a_steps=a.phase_a_steps, phase_a_gate_lr_mult=a.phase_a_gate_lr_mult,
     )
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
     if a.resume:
