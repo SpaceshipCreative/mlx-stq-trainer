@@ -42,6 +42,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from . import block as _block
 from . import loop as LP
 from . import stqtrain as T
 
@@ -1099,6 +1100,10 @@ class LoopSFT:
     def train_step(self):
         cfg, m = self.cfg, self.m
         t0 = time.perf_counter()
+        prof0 = dict(_block.PROF)
+        qmm_calls0 = int(_block.STATS.get("qmm_host_calls", 0))
+        t_head_acc = [0.0]
+        t_rows_grads_acc = 0.0
         acc, metrics, depths, rdivs, rlds = None, [], [], [], []
         famo_w = self.famo.weights() if self.famo is not None else {}
         m.lam_router_div = float(cfg.lam_router_div) * famo_w.get("router_div", 1.0)
@@ -1130,13 +1135,32 @@ class LoopSFT:
                                    int(cfg.seed) * 1_000_003 + self.step * 997 + g_idx)
                 else:
                     m.s0_jitter = None
+                raw_head = self._head(rows, metrics, depth=depth, famo_w=famo_w,
+                                      opdvr_teachers=opdvr_teachers, advantages=advantages)
+                raw_inter = self._inter_head(rows, depth, famo_w=famo_w, advantages=advantages)
+
+                def _timed_head(i, h, pre, teacher, _fn=raw_head):
+                    th0 = time.perf_counter()
+                    out = _fn(i, h, pre, teacher)
+                    t_head_acc[0] += time.perf_counter() - th0
+                    return out
+
+                _timed_inter = None
+                if raw_inter is not None:
+                    def _timed_inter(i, p_idx, h, pre, _fn=raw_inter):
+                        th0 = time.perf_counter()
+                        out = _fn(i, p_idx, h, pre)
+                        t_head_acc[0] += time.perf_counter() - th0
+                        return out
+
+                trg0 = time.perf_counter()
                 res = m.rows_grads_fn(
                     rows, self.none, cfg.scale,
-                    self._head(rows, metrics, depth=depth, famo_w=famo_w,
-                               opdvr_teachers=opdvr_teachers, advantages=advantages),
+                    _timed_head,
                     teacher=self.need_teacher(),
-                    inter_head_fn=self._inter_head(rows, depth, famo_w=famo_w, advantages=advantages),
+                    inter_head_fn=_timed_inter,
                 )
+                t_rows_grads_acc += time.perf_counter() - trg0
                 for _, info in res:
                     if info["route_flips_recompute"]:
                         raise RuntimeError("router replay mismatch on recompute")
@@ -1150,6 +1174,7 @@ class LoopSFT:
             m.s0_jitter = None
             m.lam_router_div = 0.0
             m.lam_rld = 0.0
+        t_opt0 = time.perf_counter()
         mult = LP.cosine_lr(self.step, cfg.steps, cfg.warmup_frac, cfg.min_lr_ratio)
         in_phase_a = int(cfg.phase_a_steps) > 0 and self.step < int(cfg.phase_a_steps)
         lr_of, wd_of = lr_groups(cfg, mult, step=self.step)
@@ -1190,6 +1215,16 @@ class LoopSFT:
         m.set_loop(LP.tensors_to_loop(new, m.spec))
         m.passes = 1 if cfg.control else m.spec.passes
         self.step += 1
+        t_opt_s = time.perf_counter() - t_opt0
+        prof_delta = {
+            k: round(float(_block.PROF[k] - prof0.get(k, 0.0)), 4)
+            for k in _block.PROF
+            if _block.PROF[k] - prof0.get(k, 0.0) > 1e-6
+        }
+        prof_delta["t_head"] = round(float(t_head_acc[0]), 4)
+        prof_delta["t_rows_grads"] = round(float(t_rows_grads_acc), 4)
+        prof_delta["t_optimizer"] = round(float(t_opt_s), 4)
+        prof_delta["qmm_host_calls"] = int(_block.STATS.get("qmm_host_calls", 0)) - qmm_calls0
         sup = [x for x in metrics if x["kind"] == "sup"]
         rec = {"event": "step", "step": self.step, "depths": depths, "lr_mult": mult,
                "ce": float(np.mean([x["ce"] for x in sup])) if sup else None,
@@ -1197,7 +1232,7 @@ class LoopSFT:
                "rows": len(metrics), "ret_rows": len(metrics) - len(sup), "tokens": sum(x["tokens"] for x in metrics),
                "grad_norm": st["grad_norm"], "grad_norm_entry": math.sqrt(sq["entry"]),
                "grad_norm_lora": math.sqrt(sq["lora"]), "t_step_s": time.perf_counter() - t0,
-               "peak_gb": mx.get_peak_memory() / 1e9, "entry": LP.entry_stats(m.loop)}
+               "peak_gb": mx.get_peak_memory() / 1e9, "entry": LP.entry_stats(m.loop), "prof": prof_delta}
         if rdivs:
             rec["router_div"] = float(np.mean(rdivs))
         if rlds:

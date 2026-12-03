@@ -289,9 +289,18 @@ class QMMExpertBank:
     def _active_tris(self):
         if self._gpu is not None:
             return self._gpu
-        return tuple(
+        import time as _time
+        from . import block as _block
+        t0 = _time.perf_counter()
+        tris = tuple(
             tuple(None if a is None else mx.array(a) for a in tri) for tri in self._host
         )
+        flat = [t for tri in tris for t in tri if t is not None]
+        if flat:
+            mx.eval(*flat)
+        _block._tick("qmm_host_materialize", t0)
+        _block.STATS["qmm_host_calls"] = _block.STATS.get("qmm_host_calls", 0) + 1
+        return tris
 
     @classmethod
     def from_mxfp4_index(
