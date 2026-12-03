@@ -190,7 +190,6 @@ def main() -> int:
         host_id=platform.node(),
         producer="mlx-stq",
         producer_class="mlx-mxfp4/cuda",
-        drop_kv2=(int(args.boundary) <= 20),
         start_floor_gb=args.start_floor_gb,
         stop_floor_gb=args.stop_floor_gb,
     )
