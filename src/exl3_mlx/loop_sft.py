@@ -504,6 +504,23 @@ class LoopSFT:
                 on_step(rec)
 
 
+def _mean_nll_from_lps(grp, lps, edges=None, bsum=None, bcnt=None):
+    vals = []
+    for r, lp in zip(grp, lps):
+        lp = np.asarray(lp, np.float64)
+        ls = int(r["loss_start"])
+        pos = np.arange(ls, ls + len(lp))
+        if r.get("loss_mask") is not None:  # multi-turn: the supervised (assistant) tokens only
+            sel = np.asarray(r["loss_mask"][ls:], bool)
+            lp, pos = lp[sel], pos[sel]
+        vals.append(float(-np.mean(lp)))
+        if bsum is not None and bcnt is not None and edges is not None:
+            b = np.searchsorted(edges, pos, side="right") - 1
+            np.add.at(bsum, b, -lp)
+            np.add.at(bcnt, b, 1)
+    return vals
+
+
 def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_tokens=0, ablate=None,
             control_t1=False, pos_edges=None, by_pos=None):
     """Mean supervised NLL (a masked row: over its loss_mask tokens) of held-out rows at each depth (T = 1 is the stock
@@ -524,18 +541,10 @@ def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_
             model.passes = t
             vals, bsum, bcnt = [], np.zeros(len(edges) - 1), np.zeros(len(edges) - 1)
             for grp in pass_groups(rows, batch, batch_tokens):
-                for r, lp in zip(grp, model.logprobs_batched(grp, none, scale)):
-                    lp = np.asarray(lp, np.float64)
-                    ls = int(r["loss_start"])
-                    pos = np.arange(ls, ls + len(lp))
-                    if r.get("loss_mask") is not None:  # multi-turn: the supervised (assistant) tokens only
-                        sel = np.asarray(r["loss_mask"][ls:], bool)
-                        lp, pos = lp[sel], pos[sel]
-                    vals.append(float(-np.mean(lp)))
-                    if by_pos is not None:
-                        b = np.searchsorted(edges, pos, side="right") - 1
-                        np.add.at(bsum, b, -lp)
-                        np.add.at(bcnt, b, 1)
+                lps = model.logprobs_batched(grp, none, scale)
+                vals.extend(_mean_nll_from_lps(grp, lps, edges if by_pos is not None else None,
+                                               bsum if by_pos is not None else None,
+                                               bcnt if by_pos is not None else None))
             out[int(t)] = float(np.mean(vals)) if vals else None
             if by_pos is not None:
                 by_pos[int(t)] = {f"{edges[i]}-{edges[i + 1] - 1 if i + 2 < len(edges) else 'end'}":
@@ -546,6 +555,71 @@ def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_
         if ablate is not None:
             model.set_loop(keep_loop)
     return out
+
+
+def val_nll_all_arms(model, rows, depths, scale=2.0, batch=2, *, batch_tokens=0, control=False,
+                     t1_cache=None):
+    """Evaluate all validation arms (depths, 1-pass same-LoRA control_t1, and anchor_only at T=2) sharing the exact
+    frozen stem-mode prefix group-outer, arms-inner so only one group's prefix lives in memory at a time.
+    Caches checkpoint-independent T=1 stock NLL in `t1_cache` keyed by (input_ids, loss_start, loss_mask, scale)."""
+    if control or not getattr(model, "stem", False):
+        nll = val_nll(model, rows, depths, scale, batch, batch_tokens=batch_tokens)
+        return nll, None, None
+    groups = pass_groups(rows, batch, batch_tokens)
+    row_key = None
+    if t1_cache is not None:
+        sig = [
+            [
+                [int(x) for x in r["input_ids"]],
+                int(r["loss_start"]),
+                [int(x) for x in r["loss_mask"]] if r.get("loss_mask") is not None else None,
+            ]
+            for r in rows
+        ]
+        row_key = hashlib.sha256(json.dumps({"scale": float(scale), "rows": sig}).encode()).hexdigest()[:24]
+
+    run_depths = [int(t) for t in depths]
+    nll = {}
+    if 1 in run_depths and t1_cache is not None and row_key in t1_cache:
+        nll[1] = t1_cache[row_key]
+        run_depths = [t for t in run_depths if t != 1]
+
+    loop_ts = [int(t) for t in depths if int(t) >= 2]
+    vals_by_depth = {t: [] for t in run_depths}
+    t1_ctl_vals, anc_vals = [], []
+    keep, keep_loop, keep_ctl = model.passes, model.loop, model.control
+    anc_loop = LP.anchor_only_loop(keep_loop) if loop_ts else None
+    try:
+        for grp in groups:
+            if not run_depths and not loop_ts:
+                continue
+            pfx = model.eval_prefix_group(grp, scale)
+            for t in run_depths:
+                model.set_loop(keep_loop)
+                model.passes = t
+                vals_by_depth[t].extend(_mean_nll_from_lps(grp, model.logprobs_from_prefix(grp, pfx, scale)))
+            if loop_ts:
+                model.set_loop(keep_loop)
+                model.passes = 1
+                t1_ctl_vals.extend(
+                    _mean_nll_from_lps(grp, model.logprobs_from_prefix(grp, pfx, scale, control_t1=True))
+                )
+                model.set_loop(anc_loop)
+                model.passes = 2
+                anc_vals.extend(_mean_nll_from_lps(grp, model.logprobs_from_prefix(grp, pfx, scale)))
+            del pfx
+    finally:
+        model.passes = keep
+        model.control = keep_ctl
+        model.set_loop(keep_loop)
+
+    for t in run_depths:
+        nll[t] = float(np.mean(vals_by_depth[t])) if vals_by_depth[t] else None
+    if 1 in nll and t1_cache is not None and row_key is not None:
+        t1_cache[row_key] = nll[1]
+    t1_ctl = float(np.mean(t1_ctl_vals)) if (loop_ts and t1_ctl_vals) else None
+    anc = {2: float(np.mean(anc_vals)) if anc_vals else None} if loop_ts else None
+    return nll, t1_ctl, anc
 
 
 def estimate(times, steps):

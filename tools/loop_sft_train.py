@@ -252,11 +252,13 @@ def main(argv=None):
         return
     probe = probe_rows(val, a.probe_val_rows) if a.probe_val_every > 0 else []
     long_edges = [int(x) for x in a.long_val_edges.split(",") if x.strip()]
+    val_t1_cache = {}
 
     def val_rec(step, rows=None, event="val"):
         return val_record(model, val if rows is None else rows, depths, a.scale, a.pass_tokens, a.control, step, event,
                           warmstarted=bool(a.warmstart_loop),
-                          long_rows=long_val if event == "val" else None, long_edges=long_edges)
+                          long_rows=long_val if event == "val" else None, long_edges=long_edges,
+                          t1_cache=val_t1_cache)
 
     if val and tr.step == 0:
         log(val_rec(0))
@@ -284,24 +286,24 @@ def main(argv=None):
 
 
 def val_record(model, rows, depths, scale, pass_tokens, control, step, event="val", *, warmstarted=False,
-               long_rows=None, long_edges=()):
+               long_rows=None, long_edges=(), t1_cache=None):
     """One val / probe-val log record, including v4 Open-Channel diagnostics:
     nll_t1_control (1-pass same-LoRA), nll_by_T_anchor, state_gain_t2 = NLL(anchor_only) - NLL(T=2),
-    loop_vs_t1_control_t2 = NLL(T=1 control) - NLL(T=2), and entry gate tanh stats (mean|tanh(gs)|, p95, max)."""
+    loop_vs_t1_control_t2 = NLL(T=1 control) - NLL(T=2), and entry gate tanh stats (mean|tanh(gs)|, p95, max).
+    Shares the exact frozen stem-mode prefix across arms and caches constant T=1 stock NLL across steps."""
     t0 = time.perf_counter()
     init = step == 0 and event == "val" and not warmstarted
     run = [1] if init else depths
     estats = LP.entry_stats(model.loop)
-    rec = {"event": event, "step": step, "rows": len(rows),
-           "nll_by_T": S.val_nll(model, rows, run, scale, batch_tokens=pass_tokens),
-           "entry": estats}
+    nll, t1_ctl, anc = S.val_nll_all_arms(
+        model, rows, run, scale, batch_tokens=pass_tokens, control=control, t1_cache=t1_cache,
+    )
+    rec = {"event": event, "step": step, "rows": len(rows), "nll_by_T": nll, "entry": estats}
     loop_ts = [t for t in run if t >= 2]
-    if not control and loop_ts:
-        t1_ctl = S.val_nll(model, rows, [1], scale, batch_tokens=pass_tokens, control_t1=True)[1]
+    if not control and loop_ts and t1_ctl is not None and anc is not None:
         rec["nll_t1_control"] = t1_ctl
         rec["nll_by_T_gates0"] = {t: t1_ctl for t in loop_ts}
         rec["loop_gain_by_T"] = {t: t1_ctl - rec["nll_by_T"][t] for t in loop_ts}
-        anc = S.val_nll(model, rows, [2], scale, batch_tokens=pass_tokens, ablate=LP.anchor_only_loop)
         rec["nll_by_T_anchor"] = anc
         rec["loop_state_gain_by_T"] = {2: anc[2] - rec["nll_by_T"][2]}
         rec["state_gain_t2"] = anc[2] - rec["nll_by_T"][2]

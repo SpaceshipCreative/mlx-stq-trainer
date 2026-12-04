@@ -814,6 +814,85 @@ class LoopModel(T.Model):
         hs, pres, _ = self._forward_rows(hs, pres, state, lora, scale, keep=False)
         return hs, pres
 
+    def eval_prefix_group(self, rows, scale):
+        """Exact frozen prefix for stem-mode eval (frozen spec + prelude + pass-0 stock core).
+        Returns {anchor, sel0, s0, sel_p0, state} reusable across T=1, T>=2, gates0, anchor_only, and
+        control_t1 (which reuses anchor/sel0) with zero approximation."""
+        if not self.stem or self.control:
+            raise ValueError("eval_prefix_group requires stem=True and control=False")
+        hs, pres, state = self._load_rows(rows, None)
+        for L in self.prelude:
+            hs, pres, _ = Layer(self.weights[L], scale, keep_ffn_side=False).forward(hs, pres, {}, state)
+        anchor = (hs, pres)
+        sel0 = list(state["selected"])
+        for L in self.core:
+            hs, pres, _ = Layer(self.weights[L], scale, keep_ffn_side=False).forward(hs, pres, {}, state)
+        s0 = (hs, pres)
+        sel_p0 = list(state["selected"])
+        mx.eval(*anchor[0], *anchor[1], *s0[0], *s0[1])
+        return {"anchor": anchor, "sel0": sel0, "s0": s0, "sel_p0": sel_p0, "state": state}
+
+    def final_states_from_prefix(self, prefix, scale, *, control_t1=False):
+        """Exact forward-only continuation of final_states from a cached eval_prefix_group."""
+        if not self.stem:
+            raise ValueError("final_states_from_prefix requires stem=True")
+        self._need_loop()
+        ctl = bool(control_t1 or self.control)
+        anchor = prefix["anchor"]
+        sel0 = prefix["sel0"]
+        state = prefix["state"]
+        empty_lora = {L: {} for L in self.layers}
+        drm = bool(self.spec.delta_rms_match)
+        keep_ctl = self.control
+        self.control = ctl
+        try:
+            if ctl:
+                hs, pres = anchor
+                state["selected"] = list(sel0)
+                for L in self.core:
+                    hs, pres, _ = Layer(self.weights[L], scale, keep_ffn_side=False).forward(
+                        hs, pres, self._role_lora(empty_lora, L, 0, "core"), state
+                    )
+            else:
+                hs, pres = prefix["s0"]
+                state["selected"] = list(prefix["sel_p0"])
+                cd_at = loop_cd_pass(self.loop_cd_omega, self.loop_cd_ref, self.passes)
+                cd_ref = hs if cd_at == 0 else None
+                for p in range(1, self.passes):
+                    q = self._q(p)
+                    e = self.loop["entry"][q]
+                    hs = [
+                        entry_forward(anchor[0][r], hs[r], e, zero=self._zero[q], delta_rms_match=drm)
+                        for r in range(len(hs))
+                    ]
+                    pres = anchor[1]
+                    state["selected"] = list(sel0)
+                    for L in self.core:
+                        hs, pres, _ = Layer(self.weights[L], scale, keep_ffn_side=False).forward(
+                            hs, pres, self._role_lora(empty_lora, L, p, "core"), state
+                        )
+                    if p == cd_at:
+                        cd_ref = hs
+                if cd_ref is not None:
+                    hs = [loop_cd(h, r, self.loop_cd_omega) for h, r in zip(hs, cd_ref)]
+            for L in self.coda:
+                hs, pres, _ = Layer(self.weights[L], scale, keep_ffn_side=False).forward(
+                    hs, pres, self._role_lora(empty_lora, L, 0, "coda"), state
+                )
+            return hs, pres
+        finally:
+            self.control = keep_ctl
+
+    def logprobs_from_prefix(self, rows, prefix, scale, *, control_t1=False):
+        """Exact continuation of logprobs_batched from a cached eval_prefix_group."""
+        hs, pres = self.final_states_from_prefix(prefix, scale, control_t1=control_t1)
+        out = []
+        for i, r in enumerate(rows):
+            nll, _, _, _, _ = row_head_tokens(hs[i], pres[i], self.norm, self.cfg["rms_norm_eps"], r["input_ids"],
+                                              r["loss_start"], self.head, lambda x: np.zeros_like(x))
+            out.append(-nll)
+        return out
+
     def logprobs_batched(self, rows, lora, scale):
         hs, pres = self.final_states(rows, lora, scale)
         out = []

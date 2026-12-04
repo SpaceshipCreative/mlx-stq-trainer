@@ -239,6 +239,73 @@ def cached_results(f, fm, ident, n):
     return res if len(res) == n else None
 
 
+def _prepare_stem_arm(model, arm):
+    """Prepare a stem-mode / base arm descriptor for shared-prefix evaluation, or return None if not eligible."""
+    if arm["kind"] == "base":
+        return {"arm": arm, "scale": 0.0, "passes": 1, "spec": model.spec, "loop": None,
+                "control_t1": False, "omega": 0.0, "ref": "prev"}
+    if arm["kind"] not in LOOP_KINDS:
+        return None
+    if (adapter_dir(arm["path"]) / "adapter_config.json").exists():
+        return None
+    spec, loop = LP.load_loop(Path(arm["path"]) / "loop", block.SITES)
+    if spec.core != model.spec.core or spec.lora_mode != "stem":
+        return None
+    lcfg = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())
+    if bool(lcfg.get("training", {}).get("cfg", {}).get("control", False)):
+        return None
+    scale = float(lcfg.get("training", {}).get("cfg", {}).get("scale", 2.0))
+    control_t1 = arm["kind"] == "loopctl"
+    if arm["kind"] in ("loop0", "loopanc"):
+        loop = (LP.zero_loop if arm["kind"] == "loop0" else LP.anchor_only_loop)(loop)
+    passes = 1 if control_t1 else int(arm["T"] or spec.passes)
+    if arm["kind"] == "loopcd" and passes < 2:
+        raise SystemExit(f"arm {arm['name']}: LoopCD needs a loop at T >= 2 (a --control checkpoint runs T = 1)")
+    return {"arm": arm, "scale": scale, "passes": passes, "spec": spec, "loop": loop,
+            "control_t1": control_t1, "omega": float(arm.get("omega", 0.0)), "ref": arm.get("ref", "prev")}
+
+
+def run_arms_shared_prefix(model, pending_arms, items, rows, batch, log, batch_tokens=0):
+    """Evaluate multiple stem-mode / base arms batch-outer, arms-inner sharing the exact adapter-free prefix
+    (anchor + pass-0 core s0). Returns {arm_name: results} or None if any arm is not eligible."""
+    descs = [_prepare_stem_arm(model, arm) for arm in pending_arms]
+    if any(d is None for d in descs):
+        return None
+    out_by = {d["arm"]["name"]: [] for d in descs}
+    keep_spec, keep_loop, keep_passes = model.spec, model.loop, model.passes
+    keep_ctl, keep_omega, keep_ref = model.control, model.loop_cd_omega, model.loop_cd_ref
+    t0 = time.perf_counter()
+    try:
+        for k, (b0, b1) in enumerate(batches(rows, batch, batch_tokens)):
+            chunk_items, chunk_rows = items[b0:b1], rows[b0:b1]
+            model.spec = keep_spec
+            model.control = False
+            pfx = model.eval_prefix_group(chunk_rows, 0.0)
+            for d in descs:
+                model.spec = d["spec"]
+                model.control = d["control_t1"]
+                model.loop_cd_omega, model.loop_cd_ref = d["omega"], d["ref"]
+                if d["loop"] is not None:
+                    model.set_loop(d["loop"])
+                model.passes = d["passes"]
+                hs, pres = model.final_states_from_prefix(pfx, d["scale"], control_t1=d["control_t1"])
+                name = d["arm"]["name"]
+                for it, h, p in zip(chunk_items, hs, pres):
+                    out_by[name].append(head_scores(model, h, p, it))
+            del pfx
+            if k % 5 == 0:
+                log({"shared_prefix_arms": len(descs), "done": b1, "of": len(items),
+                     "s": round(time.perf_counter() - t0, 1)})
+    finally:
+        model.spec = keep_spec
+        model.control = keep_ctl
+        model.loop_cd_omega, model.loop_cd_ref = keep_omega, keep_ref
+        if keep_loop is not None:
+            model.set_loop(keep_loop)
+        model.passes = keep_passes
+    return out_by
+
+
 def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
     model.control = False
     model.loop_cd_omega, model.loop_cd_ref = float(arm.get("omega", 0.0)), arm.get("ref", "prev")
@@ -412,6 +479,7 @@ def main():
          "entries_sha256": entries_sha, "producers": producers, "fast": fast})
     results = {}
     items_sha = T.file_sha256(a.items)
+    pending = []
     for arm in arms:
         f = out / f"results-{arm['name']}.jsonl"
         fm = out / f"results-{arm['name']}.meta.json"
@@ -424,14 +492,32 @@ def main():
             continue
         if f.exists():
             log({"arm": arm["name"], "stale": str(f), "recomputing": "provenance differs or missing"})
-        t1 = time.perf_counter()
-        res = run_arm(model, arm, items, rows, a.batch, log, a.batch_tokens)
-        fm.unlink(missing_ok=True)
-        f.write_text("".join(json.dumps(r) + "\n" for r in res))
-        fm.write_text(json.dumps(ident) + "\n")
-        results[arm["name"]] = res
-        log({"arm": arm["name"], "done": len(res), "s": round(time.perf_counter() - t1, 1),
-             "peak_gib": mx.get_peak_memory() / 2**30})
+        pending.append((arm, f, fm, ident))
+    shared_res = None
+    if len(pending) >= 2 and getattr(model, "stem", False):
+        t_sh = time.perf_counter()
+        shared_res = run_arms_shared_prefix(
+            model, [x[0] for x in pending], items, rows, a.batch, log, a.batch_tokens
+        )
+        if shared_res is not None:
+            for arm, f, fm, ident in pending:
+                res = shared_res[arm["name"]]
+                fm.unlink(missing_ok=True)
+                f.write_text("".join(json.dumps(r) + "\n" for r in res))
+                fm.write_text(json.dumps(ident) + "\n")
+                results[arm["name"]] = res
+            log({"shared_prefix_done": len(pending), "s": round(time.perf_counter() - t_sh, 1),
+                 "peak_gib": mx.get_peak_memory() / 2**30})
+    if shared_res is None:
+        for arm, f, fm, ident in pending:
+            t1 = time.perf_counter()
+            res = run_arm(model, arm, items, rows, a.batch, log, a.batch_tokens)
+            fm.unlink(missing_ok=True)
+            f.write_text("".join(json.dumps(r) + "\n" for r in res))
+            fm.write_text(json.dumps(ident) + "\n")
+            results[arm["name"]] = res
+            log({"arm": arm["name"], "done": len(res), "s": round(time.perf_counter() - t1, 1),
+                 "peak_gib": mx.get_peak_memory() / 2**30})
     summ = summarize(results, names, a.control)
     summ["arms_spec"] = arms
     summ["items"] = {"path": a.items, "sha256": items_sha, "n": len(items)}
