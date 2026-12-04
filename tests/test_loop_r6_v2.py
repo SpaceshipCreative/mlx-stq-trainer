@@ -1663,3 +1663,19 @@ def test_r6_audit_fixes_rloo_drgrpo_ema_warmup_opdvr_ret_and_old_logp(tmp_path):
     assert teachers[0] is not None and teachers[1] is None
     rec_op = tr_op.train_step()
     assert np.isfinite(rec_op["grad_norm"])
+
+    # Rollout depth safety: require_rollout_passes rejects missing depth, honors per-row rollout_passes, and logs parity
+    r_missing = dict(sup[1], off_policy=False)
+    r_missing.pop("rollout_passes", None)
+    with pytest.raises(ValueError, match="rollout_passes"):
+        S.precompute_old_logp(m, [r_missing], passes=3, scale=2.0, require_rollout_passes=True)
+
+    r_t2 = dict(sup[1], off_policy=False, rollout_passes=2)
+    r_t2["old_logp"] = np.full(len(r_t2["input_ids"]) - int(r_t2["loss_start"]), -1.5, dtype=np.float32)
+    parity = {}
+    n_p = S.precompute_old_logp(m, [r_t2], passes=3, scale=2.0, require_rollout_passes=True, parity_out=parity)
+    assert n_p == 1 and parity["depths_used"] == {2: 1} and parity["compared_rows"] == 1
+    assert parity["max_abs_diff"] >= 0.0
+    m.passes = 2
+    ref_t2 = np.asarray(m.logprobs_batched([r_t2], {L: {} for L in m.layers}, 2.0)[0], dtype=np.float32)
+    assert np.allclose(r_t2["old_logp"], ref_t2, atol=1e-6)

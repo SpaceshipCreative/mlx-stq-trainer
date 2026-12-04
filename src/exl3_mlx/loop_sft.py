@@ -1314,10 +1314,13 @@ class LoopSFT:
                 on_step(rec)
 
 
-def precompute_old_logp(model, rows, *, passes, scale=2.0, batch=2, batch_tokens=0, only_missing=False):
+def precompute_old_logp(model, rows, *, passes, scale=2.0, batch=2, batch_tokens=0, only_missing=False,
+                        require_rollout_passes=False, parity_out=None):
     """Compute exact per-token log p(y_t | x, y_{<t}) under the current LoopModel weights for RLTT+SAPO.
-    On-policy supervised rows are evaluated under the initial LoopModel (zero vLLM/MLX drift so rho=1.0 at step 0);
-    off-policy LUFFY rows get zeros (pi_off = 1, matching LUFFY probability shaping)."""
+    On-policy supervised rows are evaluated at each row's exact ``rollout_passes`` depth (when
+    ``require_rollout_passes=True``, raises ValueError if missing so T=2 rollouts are never silently
+    recomputed at T=3). When rows already carry captured serving ``old_logp``, records Spark-vs-MLX
+    parity diagnostics into ``parity_out`` before updating; off-policy LUFFY rows get zeros."""
     none = {L: {} for L in model.layers}
     keep = model.passes
     by_depth = {}
@@ -1332,19 +1335,44 @@ def precompute_old_logp(model, rows, *, passes, scale=2.0, batch=2, batch_tokens
             r["old_logp"] = np.zeros(n, dtype=np.float32)
             count += 1
             continue
-        d = int(r.get("rollout_passes") or passes)
+        rp = r.get("rollout_passes")
+        if rp is None:
+            if require_rollout_passes:
+                raise ValueError(
+                    f"on-policy RLTT row {r.get('id')!r} missing rollout_passes; refusing to assume passes={passes}"
+                )
+            d = int(passes)
+        else:
+            d = int(rp)
         by_depth.setdefault(d, []).append(r)
     if not by_depth:
+        if parity_out is not None:
+            parity_out.update({"depths_used": {}, "compared_rows": 0})
         return count
+    diffs = []
+    compared_rows = 0
     try:
         for d, group_rows in by_depth.items():
             model.passes = d
             for grp in pass_groups(group_rows, batch, batch_tokens):
                 for r, lp in zip(grp, model.logprobs_batched(grp, none, scale)):
-                    r["old_logp"] = np.asarray(lp, dtype=np.float32)
+                    new_lp = np.asarray(lp, dtype=np.float32)
+                    prev_lp = r.get("old_logp")
+                    if prev_lp is not None and len(prev_lp) == len(new_lp):
+                        diffs.append(np.abs(new_lp - np.asarray(prev_lp, dtype=np.float32)))
+                        compared_rows += 1
+                    r["old_logp"] = new_lp
                     count += 1
     finally:
         model.passes = keep
+    if parity_out is not None:
+        parity_out["depths_used"] = {int(k): len(v) for k, v in sorted(by_depth.items())}
+        parity_out["compared_rows"] = int(compared_rows)
+        if diffs:
+            cat = np.concatenate(diffs)
+            parity_out["mean_abs_diff"] = round(float(np.mean(cat)), 6)
+            parity_out["p95_abs_diff"] = round(float(np.percentile(cat, 95)), 6)
+            parity_out["max_abs_diff"] = round(float(np.max(cat)), 6)
     return count
 
 

@@ -412,9 +412,12 @@ def main(argv=None):
             log({"event": "recompute_old_logp", "cached": True, "rows": loaded_n})
         else:
             t_olp = time.perf_counter()
+            olp_parity = {}
             n_olp = S.precompute_old_logp(
                 model, sup, passes=a.max_train_passes, scale=a.scale,
                 batch=a.rows_per_pass, batch_tokens=a.pass_tokens,
+                require_rollout_passes=(int(a.max_train_passes) > 2),
+                parity_out=olp_parity,
             )
             np.savez(
                 olp_cache,
@@ -422,7 +425,7 @@ def main(argv=None):
                    for idx_r, r in enumerate(sup) if r.get("old_logp") is not None},
             )
             log({"event": "recompute_old_logp", "cached": False, "rows": n_olp,
-                 "t_s": time.perf_counter() - t_olp})
+                 "t_s": time.perf_counter() - t_olp, "parity": olp_parity})
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
     if a.resume:
         tr.load(a.resume)
