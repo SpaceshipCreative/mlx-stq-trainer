@@ -93,7 +93,8 @@ def main() -> int:
     rng = random.Random(args.seed)
 
     rows: list[dict] = []
-    stats = {"sup_pass": 0, "sup_redi": 0, "sup_hermes": 0, "ret": 0, "dropped_long": 0, "dropped_err": 0}
+    stats = {"sup_pass": 0, "sup_redi": 0, "sup_hermes": 0, "ret": 0, "dropped_long": 0, "dropped_long_think": 0,
+             "dropped_err": 0}
 
     for path in args.mined:
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -132,10 +133,9 @@ def main() -> int:
                 continue
             reasoning, answer = split_think(comp)
             ids, ls, info = enc.row(prompt, answer, reasoning=reasoning)
-            if reasoning is not None and len(ids) - 1 > args.max_tokens:
-                ids, ls, info = enc.row(prompt, answer)
             if len(ids) - 1 > args.max_tokens or len(ids) - ls < 2:
-                stats["dropped_long"] += 1
+                # A thinking trace over the cap is dropped and counted, never rebuilt as an answer with no reasoning.
+                stats["dropped_long_think" if reasoning is not None else "dropped_long"] += 1
                 continue
             rows.append({
                 "kind": "sup",

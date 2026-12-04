@@ -254,6 +254,26 @@ def load_rows(paths, idx, opdvr_npz=()):
     return rows, missing
 
 
+def split_val(sup, val_rows, stage="sft"):
+    """(val, train, counts) from the supervised rows, in file order.
+    - Validation is the first val_rows rows that are not REDI rows: the rule scripts/pod_offline_omega_sweep.sh uses.
+    - Every other row of a validation prompt is held out of training: its _redi sibling, a second sample of the same
+      prompt and, in an RL stage, that prompt's rollouts and LUFFY demo.
+    - An RL stage also drops supervised rows with no advantage and no reward. They would train as KL-only rows and
+      thin out the RL draws: that is what the rest of a Stage 1 rows file does when passed for its validation rows."""
+    def prompt(r):
+        return str(r.get("src_id") or r.get("id")).removesuffix("_redi")
+
+    val = [r for r in sup if not r.get("redi_only")][:val_rows]
+    held = {prompt(r) for r in val}
+    train = [r for r in sup if prompt(r) not in held]
+    counts = {"val": len(val), "held_out_siblings": len(sup) - len(val) - len(train), "dropped_unscored": 0}
+    if stage == "rltt_sapo":
+        scored = [r for r in train if r.get("advantage") is not None or "reward" in r]
+        counts["dropped_unscored"], train = len(train) - len(scored), scored
+    return val, train, dict(counts, train=len(train))
+
+
 def build_spec_from_args(a):
     """Build LoopSpec from CLI args, expanding --preset defaults and applying any explicit overrides."""
     core_str = a.core if a.core is not None else ("24-35" if a.preset is not None else "24-31")
@@ -389,7 +409,8 @@ def main(argv=None):
         raise SystemExit(f"{missing} rows have no cached boundary-20 entry: run the producer on rows.npz first")
     sup = [r for r in rows if r.get("kind", "sup") == "sup"]
     ret = [r for r in rows if r.get("kind") == "ret"]
-    val, sup = sup[:a.val_rows], sup[a.val_rows:]
+    val, sup, split = split_val(sup, a.val_rows, a.stage)
+    log({"event": "split", **split})
     model = S_model(a, spec)
     if init_loop is not None:
         model.set_loop(init_loop)
@@ -475,7 +496,9 @@ def main(argv=None):
         )
 
     if val and tr.step == 0:
-        log(val_rec(0, full_init=bool(init_loop is not None)))
+        # A v2 entry is not the identity at init (its gate starts at sigmoid(entry_gs_bias), 0.047 by default), so
+        # T >= 2 at step 0 is not the stock model: measure it, every later T >= 2 number is read against it.
+        log(val_rec(0, full_init=bool(init_loop is not None) or spec.is_v2))
 
     def on_step(rec):
         if power is not None:

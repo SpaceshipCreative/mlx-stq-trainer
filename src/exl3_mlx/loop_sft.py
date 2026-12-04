@@ -737,8 +737,12 @@ def lr_groups(cfg, mult, *, step=None):
 def gate_budget(cfg, steps_done):
     """sum of the gate lr over the first `steps_done` optimizer steps: the most an Adam-trained zero-init gate can have
     moved. gs_mean_abs / gate_budget near 1 = the gate pushed one way every step; near 0 = it is not being used."""
-    return sum(LP.cosine_lr(s, cfg.steps, cfg.warmup_frac, cfg.min_lr_ratio) for s in range(steps_done)) \
-        * cfg.lr * cfg.gate_lr_mult
+    def mult(s):  # the gate multiplier lr_groups applies at step s
+        in_a = s < int(cfg.phase_a_steps) and float(cfg.phase_a_gate_lr_mult) > 0.0
+        return float(cfg.phase_a_gate_lr_mult) if in_a else float(cfg.gate_lr_mult)
+
+    return sum(LP.cosine_lr(s, cfg.steps, cfg.warmup_frac, cfg.min_lr_ratio) * mult(s) for s in range(steps_done)) \
+        * cfg.lr
 
 
 def rows_digest(sup, ret):
