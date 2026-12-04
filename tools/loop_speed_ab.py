@@ -110,7 +110,7 @@ def main(argv=None) -> int:
         "--ab-start-step",
         type=int,
         default=-1,
-        help="starting tr.step; -1 picks min(20, max(1, cfg.steps // 4)) without mutating cfg.steps",
+        help="starting tr.step; -1 picks max(phase_a_steps, min(20, max(1, cfg.steps // 4))), cfg.steps unchanged",
     )
     hp.add_argument("--ab-out-json", type=Path, required=True, help="path to write A/B results JSON")
     hp.add_argument(
@@ -145,7 +145,7 @@ def main(argv=None) -> int:
     t_load_s = time.perf_counter() - t_load0
     cfg = LST.build_cfg(a, spec)
     start_step = (
-        min(20, max(1, int(cfg.steps) // 4))
+        max(int(cfg.phase_a_steps), min(20, max(1, int(cfg.steps) // 4)))  # Phase A zeroes the LoRA gradients
         if int(ha.ab_start_step) < 0
         else int(ha.ab_start_step)
     )
@@ -156,6 +156,8 @@ def main(argv=None) -> int:
         )
 
     want_names = [x.strip() for x in ha.ab_variants.split(",") if x.strip()]
+    if not want_names or want_names[0] != "off":
+        raise SystemExit("--ab-variants must start with 'off': every other variant is compared against it")
     vmap = dict(DEFAULT_VARIANTS)
     results = {}
     ref_loop = ref_ema = ref_rec = None
