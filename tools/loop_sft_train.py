@@ -26,6 +26,7 @@ from exl3_mlx import loop_sft as S  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
 
 THINK_END_ID = 128822  # '</think>' in the DeepSeek-V4.1 tokenizer (loop_data_build checks it)
+EOS_ID = 1  # '<｜end▁of▁sentence｜>' in the DeepSeek-V4.1 tokenizer
 
 
 def parse_args(argv=None):
@@ -56,6 +57,8 @@ def parse_args(argv=None):
     ap.add_argument("--router-lr", type=float, default=0.0,
                     help="> 0: dedicated LR for router_bias, IterAdaLN, mHC deltas, tau_lora_scale, halt")
     ap.add_argument("--wd", type=float, default=0.01)
+    ap.add_argument("--warmup-frac", type=float, default=0.05)
+    ap.add_argument("--min-lr-ratio", type=float, default=0.1)
     ap.add_argument("--clip", type=float, default=1.0)
     ap.add_argument("--gate-clip", type=float, default=0.0,
                     help="> 0: dedicated grad clip for gate/norm/router/adaln group (0.5 in R6)")
@@ -92,10 +95,20 @@ def parse_args(argv=None):
     ap.add_argument("--no-kl-on-all", action="store_true", help="KL only on retention rows (looped-Qwen v2 default)")
     ap.add_argument("--kl-window", type=int, default=256)
     ap.add_argument("--kl-topk", type=int, default=128)
+    ap.add_argument("--kl-stride", type=int, default=0,
+                    help="> 0: also anchor every N-th supervised position to T=1 KL across the full trace")
     ap.add_argument("--lam-stop", type=float, default=0.0, help="one-sided </think> guard on thinking rows (v3 Fix 1)")
     ap.add_argument("--stop-ce-mask-below", type=int, default=0,
                     help="no CE on </think> of a thinking row with fewer reasoning tokens than this")
     ap.add_argument("--stop-id", type=int, default=THINK_END_ID)
+    ap.add_argument("--eos-id", type=int, default=EOS_ID)
+    ap.add_argument("--guard-eos", action="store_true",
+                    help="guard EOS as well as </think> inside thinking spans (needs --lam-stop > 0)")
+    ap.add_argument("--long-row-tokens", type=int, default=0,
+                    help="> 0: cap depth of micro-batches exceeding this token count")
+    ap.add_argument("--long-row-max-passes", type=int, default=2)
+    ap.add_argument("--anchor-dropout", type=float, default=0.0,
+                    help="Phase B: probability of force_carry=True on supervised T >= 2 micro-batches")
     ap.add_argument("--lora-rank", type=int, default=None)
     ap.add_argument("--lora-ranks", default=None,
                     help="per-layer LoRA ranks, e.g. '24-31:8,32-39:24' (overrides --lora-rank on listed layers)")
@@ -343,9 +356,11 @@ def build_cfg(a, spec):
         pass_tokens=a.pass_tokens, max_train_passes=a.max_train_passes, t2_prob=a.t2_prob,
         ret_frac=a.ret_frac, lr=a.lr, gate_lr_mult=a.gate_lr_mult,
         lora_lr=a.lora_lr, lora_b_lr_mult=a.lora_b_lr_mult, router_lr=a.router_lr,
-        wd=a.wd, clip=a.clip, gate_clip=a.gate_clip,
+        wd=a.wd, warmup_frac=a.warmup_frac, min_lr_ratio=a.min_lr_ratio, clip=a.clip, gate_clip=a.gate_clip,
         lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all, kl_window=a.kl_window, kl_topk=a.kl_topk,
-        lam_stop=a.lam_stop, stop_ce_mask_below=a.stop_ce_mask_below, scale=a.scale, seed=a.seed,
+        kl_stride=a.kl_stride, lam_stop=a.lam_stop, stop_ce_mask_below=a.stop_ce_mask_below,
+        guard_eos=a.guard_eos, long_row_tokens=a.long_row_tokens, long_row_max_passes=a.long_row_max_passes,
+        anchor_dropout=a.anchor_dropout, scale=a.scale, seed=a.seed,
         control=a.control, deep_sup_weights=a.deep_sup_weights, diff_ce_gamma=a.diff_ce_gamma,
         sel_kl_high_ent_mult=a.sel_kl_high_ent_mult, sel_kl_ent_thresh=a.sel_kl_ent_thresh,
         lam_router_div=a.lam_router_div, router_div_target=a.router_div_target,
@@ -524,8 +539,8 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
     """One val / probe-val log record.
     - Step 0 (the model at init): T = 1 only. Every depth is the stock model bit for bit at init (zero gates, B = 0
       LoRA; tests/test_loop.py), so the deeper columns cost ~40 min of a full val and say nothing; T = 1 is the identity
-      check (equal to the pilot's step-0 T = 1 on the same val). When full_init=True (--init-from warm-start), run all
-      depths to capture the pre-stage baseline.
+      check (equal to the pilot's step-0 T = 1 on the same val). When full_init=True (--init-from warm-start or v2),
+      run all depths to capture the pre-stage baseline.
     - Shares the exact frozen L20/prelude/pass-0 prefix across all arms and caches the constant T=1 stock NLL."""
     t0 = time.perf_counter()
     init = step == 0 and event == "val" and not full_init
@@ -550,6 +565,7 @@ def S_model(a, spec):
     m.keep_attn_side = (not a.low_mem) and (os.environ.get("EXL3_KEEP_ATTN_SIDE", "0") == "1")
     m.fast_spec_batch = bool(getattr(a, "fast_spec_batch", False))
     m.stop_id = a.stop_id
+    m.eos_id = a.eos_id
     m.set_loop(m.new_loop())
     return m
 
