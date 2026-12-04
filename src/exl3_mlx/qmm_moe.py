@@ -439,9 +439,31 @@ class QMMExpertBank:
         tok_of = order // k_top
         return sorted_e, tok_of, order, inv_order, valid
 
+    def _effective_token_chunk(self) -> int:
+        raw = os.environ.get("EXL3_QMM_TOKEN_CHUNK", "").strip()
+        if raw:
+            return max(64, int(raw))
+        return int(self.token_chunk)
+
     def forward(self, xs: list[mx.array], idxs: list[mx.array], ws: list[mx.array], limit: float) -> list[mx.array]:
         tris = self._active_tris()
-        tc = self.token_chunk
+        tc = self._effective_token_chunk()
+        if len(xs) > 1 and os.environ.get("EXL3_QMM_CONCAT_ROWS", "0") == "1":
+            lens = [int(x.shape[0]) for x in xs]
+            x_all = mx.concatenate(xs, axis=0)
+            idx_all = mx.concatenate(idxs, axis=0)
+            w_all = mx.concatenate(ws, axis=0)
+            s_tot = int(x_all.shape[0])
+            parts = []
+            for c0 in range(0, s_tot, tc):
+                c1 = min(s_tot, c0 + tc)
+                sorted_e, tok_of, order, inv_order, valid = self._prep_indices(idx_all[c0:c1])
+                y_c = self._chunk_fwd(x_all[c0:c1], w_all[c0:c1], sorted_e, tok_of, order, inv_order, valid, tris, limit)
+                mx.eval(y_c)
+                parts.append(y_c)
+            y_all = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=0)
+            splits = np.cumsum(lens[:-1]).tolist()
+            return list(mx.split(y_all, splits, axis=0))
         outs = []
         for x, idx, w in zip(xs, idxs, ws):
             s_len = int(x.shape[0])
@@ -464,7 +486,32 @@ class QMMExpertBank:
         limit: float,
     ) -> tuple[list[mx.array], list[mx.array]]:
         tris = self._active_tris()
-        tc = self.token_chunk
+        tc = self._effective_token_chunk()
+        if len(xs) > 1 and os.environ.get("EXL3_QMM_CONCAT_ROWS", "0") == "1":
+            lens = [int(x.shape[0]) for x in xs]
+            x_all = mx.concatenate(xs, axis=0)
+            idx_all = mx.concatenate(idxs, axis=0)
+            w_all = mx.concatenate(ws, axis=0)
+            cot_all = mx.concatenate(cots, axis=0)
+            s_tot = int(x_all.shape[0])
+            dx_parts, dw_parts = [], []
+            for c0 in range(0, s_tot, tc):
+                c1 = min(s_tot, c0 + tc)
+                sorted_e, tok_of, order, inv_order, valid = self._prep_indices(idx_all[c0:c1])
+                _, (dx_c, dw_c) = mx.vjp(
+                    lambda z, ww: self._chunk_fwd(z, ww, sorted_e, tok_of, order, inv_order, valid, tris, limit),
+                    [x_all[c0:c1], w_all[c0:c1]],
+                    [cot_all[c0:c1].astype(mx.float32)],
+                )
+                dx_f = dx_c.astype(mx.float32)
+                dw_f = dw_c.astype(mx.float32)
+                mx.eval(dx_f, dw_f)
+                dx_parts.append(dx_f)
+                dw_parts.append(dw_f)
+            dx_all = dx_parts[0] if len(dx_parts) == 1 else mx.concatenate(dx_parts, axis=0)
+            dw_all = dw_parts[0] if len(dw_parts) == 1 else mx.concatenate(dw_parts, axis=0)
+            splits = np.cumsum(lens[:-1]).tolist()
+            return list(mx.split(dx_all, splits, axis=0)), list(mx.split(dw_all, splits, axis=0))
         dxs, dws = [], []
         for x, idx, w, cot in zip(xs, idxs, ws, cots):
             s_len = int(x.shape[0])

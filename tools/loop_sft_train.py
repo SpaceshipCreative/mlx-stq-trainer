@@ -197,6 +197,8 @@ def parse_args(argv=None):
                          "keyed by row['shard_key']")
     ap.add_argument("--time-steps", type=int, default=0, help="run N real steps, write timing.json and the projection")
     ap.add_argument("--low-mem", action="store_true", help="keep_ffn_side=False (recompute the FFN side)")
+    ap.add_argument("--fast-spec-batch", action="store_true",
+                    help="batch frozen spec layer L20 across sub-batch rows (exact, saves 4x L20 host copies)")
     ap.add_argument("--mlx-cache-limit-gb", type=float, default=8)
     ap.add_argument("--no-power-check", action="store_true")
     ap.add_argument("--allow-undecontaminated", action="store_true",
@@ -313,6 +315,37 @@ def build_spec_from_args(a):
     return LP.LoopSpec(lo, hi + 1, passes=a.max_train_passes, lora_mode="stem", seed=a.seed + 4242, **kw)
 
 
+def build_cfg(a, spec):
+    """Build SFTConfig from CLI args and resolved LoopSpec (shared with tools/loop_speed_ab.py)."""
+    opt_name = a.optimizer if a.optimizer is not None else ("lora_muon" if spec.is_v2 else "lora_plus")
+    return S.SFTConfig(
+        steps=a.steps, rows_per_step=a.rows_per_step, rows_per_pass=a.rows_per_pass,
+        pass_tokens=a.pass_tokens, max_train_passes=a.max_train_passes, t2_prob=a.t2_prob,
+        ret_frac=a.ret_frac, lr=a.lr, gate_lr_mult=a.gate_lr_mult,
+        lora_lr=a.lora_lr, lora_b_lr_mult=a.lora_b_lr_mult, router_lr=a.router_lr,
+        wd=a.wd, clip=a.clip, gate_clip=a.gate_clip,
+        lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all, kl_window=a.kl_window, kl_topk=a.kl_topk,
+        lam_stop=a.lam_stop, stop_ce_mask_below=a.stop_ce_mask_below, scale=a.scale, seed=a.seed,
+        control=a.control, deep_sup_weights=a.deep_sup_weights, diff_ce_gamma=a.diff_ce_gamma,
+        sel_kl_high_ent_mult=a.sel_kl_high_ent_mult, sel_kl_ent_thresh=a.sel_kl_ent_thresh,
+        lam_router_div=a.lam_router_div, router_div_target=a.router_div_target,
+        lam_halt=a.lam_halt, halt_margin=a.halt_margin,
+        s0_jitter_prob=a.s0_jitter_prob, s0_jitter_std=a.s0_jitter_std,
+        ema_decay=a.ema_decay, independent_cursors=a.independent_cursors,
+        depth_curriculum=a.depth_curriculum,
+        optimizer=opt_name, muon_beta=a.muon_beta,
+        famo=a.famo, famo_lr=a.famo_lr, famo_gamma=a.famo_gamma,
+        lam_rld=a.lam_rld, rld_floor=a.rld_floor, rld_ceiling=a.rld_ceiling,
+        lam_redi=a.lam_redi, redi_clip=a.redi_clip,
+        stage=a.stage, opdvr_lam=a.opdvr_lam,
+        sapo_tau_pos=a.sapo_tau_pos, sapo_tau_neg=a.sapo_tau_neg,
+        luffy_beta=a.luffy_beta, dr_grpo_norm_len=a.dr_grpo_norm_len,
+        rloo_shrinkage_kappa=a.rloo_shrinkage_kappa, ema_warmup=a.ema_warmup,
+        recompute_old_logp=a.recompute_old_logp, gora_probe_steps=a.gora_probe_steps,
+        phase_a_steps=a.phase_a_steps, phase_a_gate_lr_mult=a.phase_a_gate_lr_mult,
+    )
+
+
 def main(argv=None):
     a = parse_args(argv)
     out = Path(a.out)
@@ -372,33 +405,7 @@ def main(argv=None):
         model._init_loop(spec)
         model.set_loop(model.new_loop())
         log({"event": "gora", "ranks": gora_ranks, "scores": gora_scores})
-    opt_name = a.optimizer if a.optimizer is not None else ("lora_muon" if spec.is_v2 else "lora_plus")
-    cfg = S.SFTConfig(
-        steps=a.steps, rows_per_step=a.rows_per_step, rows_per_pass=a.rows_per_pass,
-        pass_tokens=a.pass_tokens, max_train_passes=a.max_train_passes, t2_prob=a.t2_prob,
-        ret_frac=a.ret_frac, lr=a.lr, gate_lr_mult=a.gate_lr_mult,
-        lora_lr=a.lora_lr, lora_b_lr_mult=a.lora_b_lr_mult, router_lr=a.router_lr,
-        wd=a.wd, clip=a.clip, gate_clip=a.gate_clip,
-        lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all, kl_window=a.kl_window, kl_topk=a.kl_topk,
-        lam_stop=a.lam_stop, stop_ce_mask_below=a.stop_ce_mask_below, scale=a.scale, seed=a.seed,
-        control=a.control, deep_sup_weights=a.deep_sup_weights, diff_ce_gamma=a.diff_ce_gamma,
-        sel_kl_high_ent_mult=a.sel_kl_high_ent_mult, sel_kl_ent_thresh=a.sel_kl_ent_thresh,
-        lam_router_div=a.lam_router_div, router_div_target=a.router_div_target,
-        lam_halt=a.lam_halt, halt_margin=a.halt_margin,
-        s0_jitter_prob=a.s0_jitter_prob, s0_jitter_std=a.s0_jitter_std,
-        ema_decay=a.ema_decay, independent_cursors=a.independent_cursors,
-        depth_curriculum=a.depth_curriculum,
-        optimizer=opt_name, muon_beta=a.muon_beta,
-        famo=a.famo, famo_lr=a.famo_lr, famo_gamma=a.famo_gamma,
-        lam_rld=a.lam_rld, rld_floor=a.rld_floor, rld_ceiling=a.rld_ceiling,
-        lam_redi=a.lam_redi, redi_clip=a.redi_clip,
-        stage=a.stage, opdvr_lam=a.opdvr_lam,
-        sapo_tau_pos=a.sapo_tau_pos, sapo_tau_neg=a.sapo_tau_neg,
-        luffy_beta=a.luffy_beta, dr_grpo_norm_len=a.dr_grpo_norm_len,
-        rloo_shrinkage_kappa=a.rloo_shrinkage_kappa, ema_warmup=a.ema_warmup,
-        recompute_old_logp=a.recompute_old_logp, gora_probe_steps=a.gora_probe_steps,
-        phase_a_steps=a.phase_a_steps, phase_a_gate_lr_mult=a.phase_a_gate_lr_mult,
-    )
+    cfg = build_cfg(a, spec)
     if a.stage == "rltt_sapo" and a.recompute_old_logp:
         olp_cache = out / "old_logp_step0.npz"
         if a.resume and olp_cache.is_file():
@@ -459,11 +466,12 @@ def main(argv=None):
         log({"event": "timing", **est})
         return
     probe = probe_rows(val, a.probe_val_rows) if a.probe_val_every > 0 else []
+    val_t1_cache = {}
 
     def val_rec(step, rows=None, event="val", full_init=False):
         return val_record(
             model, val if rows is None else rows, depths, a.scale, a.pass_tokens, a.control, step, event,
-            full_init=full_init,
+            full_init=full_init, t1_cache=val_t1_cache,
         )
 
     if val and tr.step == 0:
@@ -488,29 +496,25 @@ def main(argv=None):
     log({"event": "end", "step": tr.step})
 
 
-def val_record(model, rows, depths, scale, pass_tokens, control, step, event="val", full_init=False):
+def val_record(model, rows, depths, scale, pass_tokens, control, step, event="val", full_init=False,
+               t1_cache=None):
     """One val / probe-val log record.
     - Step 0 (the model at init): T = 1 only. Every depth is the stock model bit for bit at init (zero gates, B = 0
       LoRA; tests/test_loop.py), so the deeper columns cost ~40 min of a full val and say nothing; T = 1 is the identity
       check (equal to the pilot's step-0 T = 1 on the same val). When full_init=True (--init-from warm-start), run all
       depths to capture the pre-stage baseline.
-    - nll_by_T_gates0 (the pre-registered ablation, every gate at 0) is computed at T = 2 only and reported for every
-      T >= 2: with the entries returning the anchor, every pass after the first recomputes the same core output, so it
-      is the same number at every depth (pilot: identical to the last digit).
-    - nll_by_T_anchor / loop_state_gain_by_T (review 2026-11-28): the looped state cut out but the entry's anchor
-      adapter kept (LP.anchor_only_loop), at T = 2. gates0 also removes that adapter, so loop_gain_by_T credits the loop
-      with adapter capacity; loop_state_gain_by_T is what the looped state itself is worth."""
+    - Shares the exact frozen L20/prelude/pass-0 prefix across all arms and caches the constant T=1 stock NLL."""
     t0 = time.perf_counter()
     init = step == 0 and event == "val" and not full_init
     run = [1] if init else depths
-    rec = {"event": event, "step": step, "rows": len(rows),
-           "nll_by_T": S.val_nll(model, rows, run, scale, batch_tokens=pass_tokens)}
+    nll, g0, anc = S.val_nll_all_arms(
+        model, rows, run, scale, batch_tokens=pass_tokens, control=control, t1_cache=t1_cache,
+    )
+    rec = {"event": event, "step": step, "rows": len(rows), "nll_by_T": nll}
     loop_ts = [t for t in run if t >= 2]
-    if not control and loop_ts:
-        g0 = S.val_nll(model, rows, [2], scale, zero_gates=True, batch_tokens=pass_tokens)[2]
+    if not control and loop_ts and g0 is not None and anc is not None:
         rec["nll_by_T_gates0"] = {t: g0 for t in loop_ts}
         rec["loop_gain_by_T"] = {t: g0 - rec["nll_by_T"][t] for t in loop_ts}
-        anc = S.val_nll(model, rows, [2], scale, batch_tokens=pass_tokens, ablate=LP.anchor_only_loop)
         rec["nll_by_T_anchor"] = anc
         rec["loop_state_gain_by_T"] = {2: anc[2] - rec["nll_by_T"][2]}
     rec["t_val_s"] = time.perf_counter() - t0
@@ -521,6 +525,7 @@ def S_model(a, spec):
     m = LP.LoopModel(a.pack, spec, layers=range(21, 40), boundary=20, frozen_spec_layers=(20,))
     m.keep_ffn_side = not a.low_mem
     m.keep_attn_side = (not a.low_mem) and (os.environ.get("EXL3_KEEP_ATTN_SIDE", "0") == "1")
+    m.fast_spec_batch = bool(getattr(a, "fast_spec_batch", False))
     m.stop_id = a.stop_id
     m.set_loop(m.new_loop())
     return m

@@ -1413,7 +1413,7 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chun
     kl_tok_w = kl.get("token_w") if kl else None
     st_mask = np.asarray(stop["mask"], bool) if stop else np.zeros(n, bool)
     n_kl, n_st = max(1, len(kl_rel)), max(1, int(st_mask.sum()))
-    parts, tot = [], {"ce": 0.0, "kl": 0.0, "stop": 0.0, "nll": np.zeros(n, np.float32)}
+    parts, ce_parts, kl_parts, st_parts, nll_parts = [], [], [], [], []
     for c0 in range(0, n, chunk):
         c1 = min(n, c0 + chunk)
         x = rows[c0:c1]
@@ -1452,13 +1452,26 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chun
 
         outs, (dx,) = mx.vjp(lambda xx: list(f(xx)), [x],
                              [mx.array(1.0), mx.array(0.0), mx.array(0.0), mx.array(0.0), mx.zeros((c1 - c0,))])
-        loss, ce, klv, stv, nll = outs
-        mx.eval(dx, loss, ce, klv, stv, nll)
+        _, ce, klv, stv, nll = outs
+        mx.async_eval(dx, ce, klv, stv, nll)
+        if len(parts) >= 2:
+            mx.eval(parts[-2])
         parts.append(dx)
-        tot["ce"] += float(ce.item())
-        tot["kl"] += float(klv.item())
-        tot["stop"] += float(stv.item())
-        tot["nll"][c0:c1] = np.array(nll, np.float32)
+        ce_parts.append(ce)
+        kl_parts.append(klv)
+        st_parts.append(stv)
+        nll_parts.append(nll)
+    ce_tot_mx = sum(ce_parts[1:], ce_parts[0]) if ce_parts else mx.array(0.0)
+    kl_tot_mx = sum(kl_parts[1:], kl_parts[0]) if kl_parts else mx.array(0.0)
+    st_tot_mx = sum(st_parts[1:], st_parts[0]) if st_parts else mx.array(0.0)
+    nll_all_mx = nll_parts[0] if len(nll_parts) == 1 else mx.concatenate(nll_parts, axis=0)
+    mx.eval(*parts, ce_tot_mx, kl_tot_mx, st_tot_mx, nll_all_mx)
+    tot = {
+        "ce": float(ce_tot_mx.item()),
+        "kl": float(kl_tot_mx.item()),
+        "stop": float(st_tot_mx.item()),
+        "nll": np.array(nll_all_mx, np.float32),
+    }
     drows = mx.concatenate(parts, axis=0).astype(hidden.dtype)
     dhidden = mx.concatenate([mx.zeros((ls - 1, *hidden.shape[1:]), dtype=hidden.dtype), drows], axis=0)
     _, (dh, dpre) = mx.vjp(lambda a, b: final_collapse(a, b, model.norm, model.cfg["rms_norm_eps"]), [h, pre],
@@ -1944,6 +1957,75 @@ class LoopModel(T.Model):
 
     def logprobs_batched(self, rows, lora, scale):
         hs, pres = self.final_states(rows, lora, scale)
+        out = []
+        for i, r in enumerate(rows):
+            nll, _, _, _, _ = row_head_tokens(hs[i], pres[i], self.norm, self.cfg["rms_norm_eps"], r["input_ids"],
+                                              r["loss_start"], self.head, lambda x: np.zeros_like(x))
+            out.append(-nll)
+        return out
+
+    def eval_prefix_group(self, rows, scale):
+        """Exact frozen prefix for stem-mode eval (L20 spec + prelude + pass-0 stock core).
+        Returns (anchor, sel0, s0, sel_p0, state) reusable across T=1, T>=2, gates0, and anchor_only arms
+        with zero approximation and zero VRAM retention after the eval call returns."""
+        if not self.stem or self.control:
+            raise ValueError("eval_prefix_group requires stem=True and control=False")
+        strict_attn = self._strict_attn()
+        hs, pres, state = self._load_rows(rows, None)
+        for L in self.prelude:
+            hs, pres, _ = Layer(self.weights[L], scale, keep_ffn_side=False,
+                                strict_attn=strict_attn).forward(hs, pres, {}, state)
+        anchor = (hs, pres)
+        sel0 = list(state["selected"])
+        for L in self.core:
+            hs, pres, _ = Layer(self.weights[L], scale, keep_ffn_side=False,
+                                strict_attn=strict_attn).forward(hs, pres, {}, state)
+        s0 = (hs, pres)
+        sel_p0 = list(state["selected"])
+        mx.eval(*anchor[0], *anchor[1], *s0[0], *s0[1])
+        return {"anchor": anchor, "sel0": sel0, "s0": s0, "sel_p0": sel_p0, "state": state}
+
+    def logprobs_from_prefix(self, rows, prefix, scale):
+        """Exact continuation of logprobs_batched from a cached eval_prefix_group at self.passes / self.loop."""
+        if not self.stem or self.control:
+            raise ValueError("logprobs_from_prefix requires stem=True and control=False")
+        strict_attn = self._strict_attn()
+        anchor = prefix["anchor"]
+        sel0 = prefix["sel0"]
+        state = dict(prefix["state"])
+        hs, pres = prefix["s0"]
+        state["selected"] = list(prefix["sel_p0"])
+        empty_lora = {L: {} for L in self.layers}
+        cd_at = loop_cd_pass(self.loop_cd_omega, self.loop_cd_ref, self.passes)
+        cd_ref = hs if cd_at == 0 else None
+        for p in range(1, self.passes):
+            q = self._q(p)
+            e = self.loop["entry"][q]
+            tau = self._tau(p, self.passes)
+            hs = [
+                entry_forward(
+                    anchor[0][r], hs[r], e, zero=self._zero[q],
+                    entry_gate_mode=self.spec.entry_gate_mode, gs_bias=self.spec.entry_gs_bias,
+                    sinkhorn_iters=self.spec.sinkhorn_iters, tau=tau,
+                    entry_ortho_inj=self.spec.entry_ortho_inj,
+                )
+                for r in range(len(hs))
+            ]
+            if "pre_beta" in e:
+                pres = [entry_pre_forward(anchor[1][r], pres[r], e, zero=self._zero[q]) for r in range(len(pres))]
+            else:
+                pres = anchor[1]
+            state["selected"] = list(sel0)
+            for L in self.core:
+                layer = Layer(self.weights[L], scale, keep_ffn_side=False, strict_attn=strict_attn, tau=tau)
+                hs, pres, _ = layer.forward(hs, pres, self._role_lora(empty_lora, L, p, "core"), state)
+            if p == cd_at:
+                cd_ref = hs
+        if cd_ref is not None:
+            hs = [loop_cd(h, r, self.loop_cd_omega) for h, r in zip(hs, cd_ref)]
+        for L in self.coda:
+            layer = Layer(self.weights[L], scale, keep_ffn_side=False, strict_attn=strict_attn, tau=0.0)
+            hs, pres, _ = layer.forward(hs, pres, self._role_lora(empty_lora, L, 0, "coda"), state)
         out = []
         for i, r in enumerate(rows):
             nll, _, _, _, _ = row_head_tokens(hs[i], pres[i], self.norm, self.cfg["rms_norm_eps"], r["input_ids"],

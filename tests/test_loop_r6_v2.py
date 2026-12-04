@@ -1679,3 +1679,114 @@ def test_r6_audit_fixes_rloo_drgrpo_ema_warmup_opdvr_ret_and_old_logp(tmp_path):
     m.passes = 2
     ref_t2 = np.asarray(m.logprobs_batched([r_t2], {L: {} for L in m.layers}, 2.0)[0], dtype=np.float32)
     assert np.allclose(r_t2["old_logp"], ref_t2, atol=1e-6)
+
+
+def test_r6_speed_phase1_exactness_wp0_wp3_wp4_wp5(tmp_path, monkeypatch):
+    """Exactness tests for Phase 1 speedups (WP0 prof, WP3 head/loss chunking, WP4 QMM concat-rows, WP5 val prefix)."""
+    from exl3_mlx import qmm_moe
+
+    # WP3: chunk=4 vs chunk=64 (unchunked) exactness across head_ce_kl, REDI, OPDVR, and RLTT+SAPO
+    sup, ret = _sft_rows()
+    m = _r6_model(passes=3, entry_swiglu=True, entry_ortho_inj=True, bora_blocks=4, pass_split_b=True)
+    m.stop_id = STOP
+    g_p = np.random.default_rng(77)
+    t_pert = {k: (v + 0.1 * g_p.standard_normal(v.shape)).astype(np.float32)
+              for k, v in LP.loop_to_tensors(m.new_loop()).items()}
+    m.set_loop(LP.tensors_to_loop(t_pert, m.spec))
+    r0 = dict(sup[0])
+    ids = r0["input_ids"]
+    ls = int(r0["loss_start"])
+    n = len(ids) - ls
+    h, pre = m.final_states([r0], {L: {} for L in m.layers}, 2.0)
+
+    # (a) head_ce_kl
+    ce_w = np.full(n, 1.0 / n, np.float32)
+    dh_a, dp_a, inf_a = LP.head_ce_kl(m, h[0], pre[0], ids, ls, ce_w=ce_w, chunk=4)
+    dh_b, dp_b, inf_b = LP.head_ce_kl(m, h[0], pre[0], ids, ls, ce_w=ce_w, chunk=64)
+    assert abs(inf_a["ce_sum"] - inf_b["ce_sum"]) < 1e-6
+    assert np.allclose(np.array(dh_a.astype(mx.float32), np.float32),
+                       np.array(dh_b.astype(mx.float32), np.float32), atol=1e-5, rtol=1e-5)
+    assert np.allclose(np.array(dp_a.astype(mx.float32), np.float32),
+                       np.array(dp_b.astype(mx.float32), np.float32), atol=1e-5, rtol=1e-5)
+
+    # (b) REDI
+    em = np.ones(n, np.float32)
+    dh_a, dp_a, inf_a = S.redi_critical_token_loss(m, h[0], pre[0], ids, ls, em, chunk=4)
+    dh_b, dp_b, inf_b = S.redi_critical_token_loss(m, h[0], pre[0], ids, ls, em, chunk=64)
+    assert abs(inf_a["redi_mean"] - inf_b["redi_mean"]) < 1e-6
+    assert np.allclose(np.array(dh_a.astype(mx.float32), np.float32),
+                       np.array(dh_b.astype(mx.float32), np.float32), atol=1e-5, rtol=1e-5)
+
+    # (c) OPDVR
+    t_idx = np.tile(np.arange(4, dtype=np.int32), (n, 1))
+    t_lp = np.full((n, 4), -2.0, dtype=np.float32)
+    dh_a, dp_a, inf_a = S.opdvr_cross_loop_loss(m, h[0], pre[0], ids, ls, teacher_idx=t_idx, teacher_lp=t_lp, chunk=4)
+    dh_b, dp_b, inf_b = S.opdvr_cross_loop_loss(m, h[0], pre[0], ids, ls, teacher_idx=t_idx, teacher_lp=t_lp, chunk=64)
+    assert abs(inf_a["opdvr_mean"] - inf_b["opdvr_mean"]) < 1e-6
+    assert np.allclose(np.array(dh_a.astype(mx.float32), np.float32),
+                       np.array(dh_b.astype(mx.float32), np.float32), atol=1e-5, rtol=1e-5)
+
+    # (d) RLTT+SAPO
+    olp = np.full(n, -1.5, dtype=np.float32)
+    dh_a, dp_a, inf_a = S.rltt_sapo_loss(m, h[0], pre[0], ids, ls, old_logp=olp, advantage=0.5, chunk=4)
+    dh_b, dp_b, inf_b = S.rltt_sapo_loss(m, h[0], pre[0], ids, ls, old_logp=olp, advantage=0.5, chunk=64)
+    assert abs(inf_a["rltt_sapo"] - inf_b["rltt_sapo"]) < 1e-6
+    assert np.allclose(np.array(dh_a.astype(mx.float32), np.float32),
+                       np.array(dh_b.astype(mx.float32), np.float32), atol=1e-5, rtol=1e-5)
+
+    # WP4: QMMExpertBank EXL3_QMM_CONCAT_ROWS=1 vs 0 exactness on forward and backward across 3 rows of varied lengths
+    rng = np.random.default_rng(123)
+    n_exp, d_in, d_hid, k_top = 4, 64, 64, 2
+    kw = qmm_moe.QMM_MODES["affine4"]
+    w1_q = mx.quantize(mx.array(0.05 * rng.standard_normal((n_exp, d_hid, d_in)).astype(np.float16)), **kw)
+    w3_q = mx.quantize(mx.array(0.05 * rng.standard_normal((n_exp, d_hid, d_in)).astype(np.float16)), **kw)
+    w2_q = mx.quantize(mx.array(0.05 * rng.standard_normal((n_exp, d_in, d_hid)).astype(np.float16)), **kw)
+    bank = qmm_moe.QMMExpertBank(w1_q, w3_q, w2_q, "affine4", pin_gpu=True, token_chunk=8)
+    lens = [5, 9, 4]
+    xs = [mx.array(0.2 * rng.standard_normal((L_i, d_in)).astype(np.float16)) for L_i in lens]
+    idxs = [mx.array(rng.integers(0, n_exp, size=(L_i, k_top), dtype=np.int32)) for L_i in lens]
+    ws = [mx.array(rng.uniform(0.1, 0.9, size=(L_i, k_top)).astype(np.float32)) for L_i in lens]
+    cots = [mx.array(0.2 * rng.standard_normal((L_i, d_in)).astype(np.float32)) for L_i in lens]
+
+    monkeypatch.setenv("EXL3_QMM_CONCAT_ROWS", "0")
+    monkeypatch.setenv("EXL3_QMM_TOKEN_CHUNK", "64")
+    y_ref = bank.forward(xs, idxs, ws, limit=7.0)
+    dx_ref, dw_ref = bank.backward(xs, idxs, ws, cots, limit=7.0)
+
+    monkeypatch.setenv("EXL3_QMM_CONCAT_ROWS", "1")
+    monkeypatch.setenv("EXL3_QMM_TOKEN_CHUNK", "64")
+    y_cat = bank.forward(xs, idxs, ws, limit=7.0)
+    dx_cat, dw_cat = bank.backward(xs, idxs, ws, cots, limit=7.0)
+
+    for a, b in zip(y_ref, y_cat):
+        assert np.allclose(np.array(a, np.float32), np.array(b, np.float32), atol=1e-5, rtol=1e-5)
+    for a, b in zip(dx_ref, dx_cat):
+        assert np.allclose(np.array(a, np.float32), np.array(b, np.float32), atol=1e-5, rtol=1e-5)
+    for a, b in zip(dw_ref, dw_cat):
+        assert np.allclose(np.array(a, np.float32), np.array(b, np.float32), atol=1e-5, rtol=1e-5)
+
+    # WP5: val_nll_all_arms (shared prefix + T=1 cache) matches uncached val_nll identically
+    t1_cache = {}
+    nll_fast, g0_fast, anc_fast = S.val_nll_all_arms(m, sup[:2], [1, 2, 3], scale=2.0, t1_cache=t1_cache)
+    nll_ref = S.val_nll(m, sup[:2], [1, 2, 3], scale=2.0)
+    g0_ref = S.val_nll(m, sup[:2], [2], scale=2.0, zero_gates=True)[2]
+    anc_ref = S.val_nll(m, sup[:2], [2], scale=2.0, ablate=LP.anchor_only_loop)
+    for t in (1, 2, 3):
+        assert abs(nll_fast[t] - nll_ref[t]) < 1e-12
+    assert abs(g0_fast - g0_ref) < 1e-12
+    assert abs(anc_fast[2] - anc_ref[2]) < 1e-12
+    # Second call hits T=1 cache cleanly
+    assert len(t1_cache) == 1
+    nll_fast2, _, _ = S.val_nll_all_arms(m, sup[:2], [1, 2], scale=2.0, t1_cache=t1_cache)
+    assert nll_fast2[1] == nll_ref[1]
+
+    # WP0: train_step populates prof dict cleanly
+    tr = S.LoopSFT(
+        m, sup, ret,
+        S.SFTConfig(steps=2, rows_per_step=2, rows_per_pass=2, lam_kl=0.1, optimizer="lora_muon",
+                    depth_curriculum="0:2=1.0", kl_window=8, kl_topk=16, seed=7),
+        tmp_path / "wp0_prof", log=lambda r: None,
+    )
+    rec = tr.train_step()
+    assert "prof" in rec and "t_head" in rec["prof"] and "t_rows_grads" in rec["prof"] and "t_optimizer" in rec["prof"]
+    assert "qmm_host_calls" in rec["prof"]
