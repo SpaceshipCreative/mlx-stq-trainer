@@ -470,10 +470,11 @@ def sinkhorn_birkhoff(logits, iters: int = DEFAULT_SINKHORN_ITERS, eps: float = 
 def entry_apply(anchor, s, gs, gm, a, b, *, entry_gate_mode="tanh", gs_bias=DEFAULT_RLT_GS_BIAS,
                 h_loop=None, h_loop_logits=None, sinkhorn_iters=DEFAULT_SINKHORN_ITERS,
                 norm_s=None, norm_a=None, tau_gs_delta=None, tau=0.0,
-                a_up=None, entry_ortho_inj=False):
+                a_up=None, entry_ortho_inj=False, force_carry=False):
     """Workspace entry per stream: anchor, s [S, hc, D] (bf16) -> [S, hc, D] in anchor's dtype (fp32 inside).
     Supports both v1 (tanh + gm) and v2 (rlt sigmoid + Birkhoff h_loop + norm_s/a + tau_gs_delta + optional
-    SwiGLU a_up + optional OrthoInj s_orth), matching spark_ds41/model/loop.py op for op."""
+    SwiGLU a_up + optional OrthoInj s_orth), matching spark_ds41/model/loop.py op for op.
+    force_carry=True (Anchor-Carry Dropout): overrides the carry gate (alpha or tanh(gs)) to 1.0."""
     af, sf = anchor.astype(mx.float32), s.astype(mx.float32)
     rms_af = _rms(af)
     rms_sf = _rms(sf)
@@ -501,7 +502,7 @@ def entry_apply(anchor, s, gs, gm, a, b, *, entry_gate_mode="tanh", gs_bias=DEFA
     if tau_gs_delta is not None and float(tau) != 0.0:
         gs_eff = gs_eff + float(tau) * tau_gs_delta.astype(mx.float32)
     if entry_gate_mode == "rlt":
-        alpha = mx.sigmoid(gs_eff + float(gs_bias))
+        alpha = 1.0 if force_carry else mx.sigmoid(gs_eff + float(gs_bias))
         if entry_ortho_inj:
             proj = mx.sum(s_mixed * af, axis=-1, keepdims=True) / (mx.sum(af * af, axis=-1, keepdims=True) + ENTRY_EPS)
             s_orth = s_mixed - proj * af
@@ -511,7 +512,8 @@ def entry_apply(anchor, s, gs, gm, a, b, *, entry_gate_mode="tanh", gs_bias=DEFA
     else:
         if gm is None:
             raise ValueError("entry_gate_mode='tanh' requires gm tensor")
-        out = af + mx.tanh(gs_eff) * (s_mixed - af) + gm.astype(mx.float32) * delta
+        carry = 1.0 if force_carry else mx.tanh(gs_eff)
+        out = af + carry * (s_mixed - af) + gm.astype(mx.float32) * delta
     return out.astype(anchor.dtype)
 
 
@@ -560,9 +562,9 @@ def _entry_mode(e, entry_gate_mode=None):
 
 def entry_forward(anchor, s, e, *, zero=None, chunk=ENTRY_TOKEN_CHUNK, entry_gate_mode=None,
                   gs_bias=DEFAULT_RLT_GS_BIAS, sinkhorn_iters=DEFAULT_SINKHORN_ITERS, tau=0.0,
-                  entry_ortho_inj=False):
+                  entry_ortho_inj=False, force_carry=False):
     """Token-chunked entry (every op is per token). zero=True returns the anchor itself (exact identity)."""
-    if zero if zero is not None else entry_is_zero(e):
+    if (not force_carry) and (zero if zero is not None else entry_is_zero(e)):
         return anchor
     mode = _entry_mode(e, entry_gate_mode)
     gm = e.get("gm")
@@ -577,6 +579,7 @@ def entry_forward(anchor, s, e, *, zero=None, chunk=ENTRY_TOKEN_CHUNK, entry_gat
             entry_gate_mode=mode, gs_bias=gs_bias, h_loop_logits=h_loop_logits,
             sinkhorn_iters=sinkhorn_iters, norm_s=norm_s, norm_a=norm_a,
             tau_gs_delta=tau_gs_delta, tau=tau, a_up=a_up, entry_ortho_inj=entry_ortho_inj,
+            force_carry=force_carry,
         )
         for c0 in range(0, anchor.shape[0], chunk)
     ]
@@ -596,7 +599,7 @@ def entry_pre_forward(anchor_pre, s_pre, e, *, zero=False):
 
 def entry_vjp(anchor, s, e, d_out, *, chunk=ENTRY_TOKEN_CHUNK, entry_gate_mode=None,
               gs_bias=DEFAULT_RLT_GS_BIAS, sinkhorn_iters=DEFAULT_SINKHORN_ITERS, tau=0.0,
-              entry_ortho_inj=False):
+              entry_ortho_inj=False, force_carry=False):
     """(d anchor, d s, {name: d param fp32}) of entry_apply given d_out (anchor's dtype), token-chunked; the parameter
     grads are summed over chunks in fp32. Differentiates all present v1 or v2 parameters."""
     mode = _entry_mode(e, entry_gate_mode)
@@ -615,6 +618,7 @@ def entry_vjp(anchor, s, e, d_out, *, chunk=ENTRY_TOKEN_CHUNK, entry_gate_mode=N
                 norm_s=pm.get("norm_s"), norm_a=pm.get("norm_a"),
                 tau_gs_delta=pm.get("tau_gs_delta"), tau=tau,
                 a_up=pm.get("a_up"), entry_ortho_inj=entry_ortho_inj,
+                force_carry=force_carry,
             )
 
         _, g = mx.vjp(_f, prim, [d_out[c0:c0 + chunk]])
@@ -1177,23 +1181,26 @@ def cosine_lr(step, steps, warmup_frac=0.05, min_ratio=0.1):
     return min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * t))
 
 
-def clip_and_adam_groups(params, grads_sum, n_div, opt, *, lr_of, group_of=None, wd_of=None, clip=1.0, clip_of=None,
+def clip_and_adam_groups(params, grads_sum, n_div, opt, *, lr_of, group_of=None, wd_of=None,
+                         frozen_of=None, step_of=None, clip=1.0, clip_of=None,
                          b1=0.9, b2=0.999, eps=1e-8):
     """T.clip_and_adam with a per-key learning rate (lr_of(key)), optional per-group clipping (group_of(key) ->
-    hashable; None = one global norm) and optional decoupled weight decay (wd_of(key), AdamW). Identical arithmetic per
-    group, so one group, a constant lr_of and no decay reproduce T.clip_and_adam bit for bit, and with group_of =
-    is_loop_key the LoRA keys get exactly B20's clipped update (the loop's own gradient never rescales them)."""
+    hashable; None = one global norm), optional decoupled weight decay (wd_of(key), AdamW), optional frozen_of(key)
+    (skip param/grad/moment updates), and optional step_of(key, t) for per-group bias-correction step."""
     keys = sorted(params)
-    g = {k: (grads_sum[k] / np.float32(n_div)).astype(np.float32) for k in keys}
-    if not all(np.isfinite(g[k]).all() for k in keys):
+    frozen = (lambda k: False) if frozen_of is None else frozen_of
+    active_keys = [k for k in keys if not frozen(k)]
+    g = {k: (grads_sum[k] / np.float32(n_div)).astype(np.float32) for k in active_keys}
+    if not all(np.isfinite(g[k]).all() for k in active_keys):
         raise FloatingPointError("non-finite gradient; optimizer not updated")
     raw = dict(g)
-    total = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in keys))
+    total = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in active_keys))
     grp = (lambda k: None) if group_of is None else group_of
-    scales = {}
-    for gk in sorted({grp(k) for k in keys}, key=str):
-        ks = [k for k in keys if grp(k) == gk]
+    scales, group_norms = {}, {}
+    for gk in sorted({grp(k) for k in active_keys}, key=str):
+        ks = [k for k in active_keys if grp(k) == gk]
         norm = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in ks))
+        group_norms[str(gk)] = norm
         c_max = float(clip_of(gk)) if clip_of is not None else float(clip)
         scales[gk] = min(c_max / (norm + 1e-6), 1.0)
         if scales[gk] < 1.0:
@@ -1201,10 +1208,14 @@ def clip_and_adam_groups(params, grads_sum, n_div, opt, *, lr_of, group_of=None,
                 g[k] = (g[k] * np.float32(scales[gk])).astype(np.float32)
     scale = scales.get(False, scales.get(None, 1.0))
     t = opt["t"] + 1
-    c2 = np.float32(1) / np.sqrt(np.float32(1) - np.float32(b2) ** np.float32(t))
     new = {}
     for k in keys:
-        c1 = np.float32(lr_of(k)) / (np.float32(1) - np.float32(b1) ** np.float32(t))
+        if frozen(k):
+            new[k] = params[k].copy()
+            continue
+        tk = max(1, int(step_of(k, t))) if step_of is not None else t
+        c1 = np.float32(lr_of(k)) / (np.float32(1) - np.float32(b1) ** np.float32(tk))
+        c2 = np.float32(1) / np.sqrt(np.float32(1) - np.float32(b2) ** np.float32(tk))
         m = opt["m"][k] * np.float32(b1) + np.float32(1 - b1) * g[k]
         v = opt["v"][k] * np.float32(b2) + np.float32(1 - b2) * (g[k] * g[k])
         opt["m"][k], opt["v"][k] = m.astype(np.float32), v.astype(np.float32)
@@ -1215,10 +1226,13 @@ def clip_and_adam_groups(params, grads_sum, n_div, opt, *, lr_of, group_of=None,
         if not np.isfinite(new[k]).all():
             raise FloatingPointError(f"non-finite updated parameter {k}")
     opt["t"] = t
-    sq = {is_l: math.sqrt(sum(float(np.sum(raw[k] * raw[k], dtype=np.float32)) for k in keys if is_loop_key(k) == is_l))
+    sq = {is_l: math.sqrt(sum(float(np.sum(raw[k] * raw[k], dtype=np.float32)) for k in active_keys
+                              if is_loop_key(k) == is_l))
           for is_l in (False, True)}
     return new, opt, {"grad_norm": total, "clip_scale": scale, "clip_scale_loop": scales.get(True),
-                      "grad_norm_lora": sq[False], "grad_norm_loop": sq[True]}
+                      "grad_norm_lora": sq[False], "grad_norm_loop": sq[True],
+                      "group_grad_norms": group_norms,
+                      "group_clip_scales": {str(k): v for k, v in scales.items()}}
 
 
 def newton_schulz5(G, steps: int = 5, eps: float = 1e-7):
@@ -1255,25 +1269,30 @@ def _lora_pair_base(k: str) -> str | None:
     return None
 
 
-def step_lora_muon(params, grads_sum, n_div, opt, *, lr_of, group_of=None, wd_of=None, clip=1.0, clip_of=None,
+def step_lora_muon(params, grads_sum, n_div, opt, *, lr_of, group_of=None, wd_of=None,
+                   frozen_of=None, step_of=None, clip=1.0, clip_of=None,
                    muon_beta=0.95, ns_steps=5, b1=0.9, b2=0.999, eps=1e-8):
     """Hybrid LoRA-Muon + Muon + AdamW optimizer step:
       - 2D LoRA (A, B) pairs: spectral steepest descent via MLX newton_schulz5 with Nesterov momentum, RMS-matched
         scaling (0.2 * sqrt(max(m, n))), and split decoupled weight decay.
       - 2D WorkspaceEntry (a, a_up, b) and LoopSwiGLU (w_gate, w_up, w_down) matrices: Muon (NS5 + Nesterov + WD).
       - All 1D / vector / gate / norm / mHC / q_temp / layerscale / bora_sigma / halt params: AdamW.
+    Supports optional frozen_of(key) and step_of(key, t) matching clip_and_adam_groups.
     Returns (new_params, opt, stats) matching clip_and_adam_groups."""
     keys = sorted(params)
-    g = {k: (grads_sum[k] / np.float32(n_div)).astype(np.float32) for k in keys}
-    if not all(np.isfinite(g[k]).all() for k in keys):
+    frozen = (lambda k: False) if frozen_of is None else frozen_of
+    active_keys = [k for k in keys if not frozen(k)]
+    g = {k: (grads_sum[k] / np.float32(n_div)).astype(np.float32) for k in active_keys}
+    if not all(np.isfinite(g[k]).all() for k in active_keys):
         raise FloatingPointError("non-finite gradient; optimizer not updated")
     raw = dict(g)
-    total = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in keys))
+    total = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in active_keys))
     grp = (lambda k: None) if group_of is None else group_of
-    scales = {}
-    for gk in sorted({grp(k) for k in keys}, key=str):
-        ks = [k for k in keys if grp(k) == gk]
+    scales, group_norms = {}, {}
+    for gk in sorted({grp(k) for k in active_keys}, key=str):
+        ks = [k for k in active_keys if grp(k) == gk]
         norm = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in ks))
+        group_norms[str(gk)] = norm
         c_max = float(clip_of(gk)) if clip_of is not None else float(clip)
         scales[gk] = min(c_max / (norm + 1e-6), 1.0)
         if scales[gk] < 1.0:
@@ -1281,12 +1300,14 @@ def step_lora_muon(params, grads_sum, n_div, opt, *, lr_of, group_of=None, wd_of
                 g[k] = (g[k] * np.float32(scales[gk])).astype(np.float32)
     scale = scales.get(False, scales.get(None, 1.0))
     t = opt["t"] + 1
-    c2 = np.float32(1) / np.sqrt(np.float32(1) - np.float32(b2) ** np.float32(t))
     muon_m = opt.setdefault("muon_m", {})
     mb = np.float32(muon_beta)
     new = {}
     muon_keys = 0
     for k in keys:
+        if frozen(k):
+            new[k] = params[k].copy()
+            continue
         lr = float(lr_of(k))
         wd = 0.0 if wd_of is None else float(wd_of(k))
         if is_muon_2d_key(k, params[k]):
@@ -1312,7 +1333,9 @@ def step_lora_muon(params, grads_sum, n_div, opt, *, lr_of, group_of=None, wd_of
                 w_new = (w_new - np.float32(lr * wd) * params[k]).astype(np.float32)
             new[k] = w_new
         else:
-            c1 = np.float32(lr) / (np.float32(1) - np.float32(b1) ** np.float32(t))
+            tk = max(1, int(step_of(k, t))) if step_of is not None else t
+            c1 = np.float32(lr) / (np.float32(1) - np.float32(b1) ** np.float32(tk))
+            c2 = np.float32(1) / np.sqrt(np.float32(1) - np.float32(b2) ** np.float32(tk))
             m = opt["m"][k] * np.float32(b1) + np.float32(1 - b1) * g[k]
             v = opt["v"][k] * np.float32(b2) + np.float32(1 - b2) * (g[k] * g[k])
             opt["m"][k], opt["v"][k] = m.astype(np.float32), v.astype(np.float32)
@@ -1323,10 +1346,13 @@ def step_lora_muon(params, grads_sum, n_div, opt, *, lr_of, group_of=None, wd_of
         if not np.isfinite(new[k]).all():
             raise FloatingPointError(f"non-finite updated parameter {k}")
     opt["t"] = t
-    sq = {is_l: math.sqrt(sum(float(np.sum(raw[k] * raw[k], dtype=np.float32)) for k in keys if is_loop_key(k) == is_l))
+    sq = {is_l: math.sqrt(sum(float(np.sum(raw[k] * raw[k], dtype=np.float32)) for k in active_keys
+                              if is_loop_key(k) == is_l))
           for is_l in (False, True)}
     return new, opt, {"grad_norm": total, "clip_scale": scale, "clip_scale_loop": scales.get(True),
-                      "grad_norm_lora": sq[False], "grad_norm_loop": sq[True], "muon_keys": muon_keys}
+                      "grad_norm_lora": sq[False], "grad_norm_loop": sq[True], "muon_keys": muon_keys,
+                      "group_grad_norms": group_norms,
+                      "group_clip_scales": {str(k): v for k, v in scales.items()}}
 
 
 # ---------------------------------------------------------------------------------------------------------------- head
@@ -1443,7 +1469,11 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chun
                     per_tok = per_tok * kl_tok_w[j_idx]
                 klv = mx.sum(per_tok)
             stv = mx.array(0.0)
-            if sm is not None:
+            if sm is not None and "ids" in stop:
+                lp_s = lg[:, mx.array([int(t) for t in stop["ids"]])] - lse[:, None]
+                gap = mx.maximum(lp_s - stop["ref"][c0:c1], 0.0)
+                stv = mx.sum(gap * gap * sm[:, None])
+            elif sm is not None:
                 lp_s = lg[:, stop["id"]] - lse
                 gap = mx.maximum(lp_s - stop["ref"][c0:c1], 0.0)
                 stv = mx.sum(gap * gap * sm)
@@ -1671,7 +1701,7 @@ class LoopModel(T.Model):
         return not (self.spec.is_v2 or self.spec.targets is not None)
 
     # ---- chain
-    def _forward_rows(self, hs, pres, state, lora, scale, keep, *, save_inter=False):
+    def _forward_rows(self, hs, pres, state, lora, scale, keep, *, save_inter=False, force_carry=False):
         """Layer-major looped chain over a sub-batch. Returns (h_last, pre_last, ctx); ctx holds the stores of the
         trainable visits (keep=True), the anchor, every pass's input s_{p-1}, and s_0 with its selection state (the T = 1
         teacher's start)."""
@@ -1681,6 +1711,7 @@ class LoopModel(T.Model):
         inter_states = {}
         pass_states = {}
         strict_attn = self._strict_attn()
+        fc = bool(force_carry and keep and not self.control)
         want_rdiv = keep and float(self.lam_router_div) > 0.0 and self.passes > 1
         want_rld = keep and float(self.lam_rld) > 0.0 and self.passes > 1
 
@@ -1719,7 +1750,7 @@ class LoopModel(T.Model):
                         anchor[0][r], hs[r], e, zero=self._zero[q],
                         entry_gate_mode=self.spec.entry_gate_mode, gs_bias=self.spec.entry_gs_bias,
                         sinkhorn_iters=self.spec.sinkhorn_iters, tau=tau,
-                        entry_ortho_inj=self.spec.entry_ortho_inj,
+                        entry_ortho_inj=self.spec.entry_ortho_inj, force_carry=fc,
                     )
                     for r in range(len(hs))
                 ]
@@ -1758,7 +1789,7 @@ class LoopModel(T.Model):
         return hs, pres, {"visits": visits, "anchor": anchor, "m_prev": m_prev, "m_prev_pre": m_prev_pre,
                           "s0": s0, "sel_p0": sel_p0, "sel0": sel0, "passes": self.passes,
                           "p0_router_probs": p0_router_probs, "inter_states": inter_states,
-                          "pass_states": pass_states}
+                          "pass_states": pass_states, "force_carry": fc}
 
     def teacher_states(self, ctx, lora, scale, state):
         """(h, pre) per row of the ONE-pass chain continued from s_0 through the coda: in stem mode the coda carries no
@@ -1860,6 +1891,7 @@ class LoopModel(T.Model):
             q = self._q(p)
             e = self.loop["entry"][q]
             tau = self._tau(p, passes)
+            fc = bool(ctx.get("force_carry", False))
             has_pb = "pre_beta" in e and not self._zero[q]
             d_prev, d_prev_pre = [], []
             for r in range(n):
@@ -1867,7 +1899,7 @@ class LoopModel(T.Model):
                     anchor_h[r], ctx["m_prev"][p][r], e, d_out[r],
                     entry_gate_mode=self.spec.entry_gate_mode, gs_bias=self.spec.entry_gs_bias,
                     sinkhorn_iters=self.spec.sinkhorn_iters, tau=tau,
-                    entry_ortho_inj=self.spec.entry_ortho_inj,
+                    entry_ortho_inj=self.spec.entry_ortho_inj, force_carry=fc,
                 )
                 if has_pb and d_pre is not None:
                     dap, dsp, dpb = entry_pre_vjp(anchor_pre[r], ctx["m_prev_pre"][p][r], e["pre_beta"], d_pre[r])
@@ -1942,6 +1974,80 @@ class LoopModel(T.Model):
         hs, pres, _ = self._forward_rows(hs, pres, state, lora, scale, keep=False)
         return hs, pres
 
+    def eval_prefix_group(self, rows, scale):
+        """Exact frozen prefix for stem-mode eval (L20 spec + prelude + pass-0 stock core).
+        Returns (anchor, sel0, s0, sel_p0, state) reusable across T=1, T>=2, gates0, and anchor_only arms
+        with zero approximation and zero VRAM retention after the eval call returns."""
+        if not self.stem or self.control:
+            raise ValueError("eval_prefix_group requires stem=True and control=False")
+        strict_attn = self._strict_attn()
+        hs, pres, state = self._load_rows(rows, None)
+        for L in self.prelude:
+            hs, pres, _ = Layer(self.weights[L], scale, keep_ffn_side=False,
+                                strict_attn=strict_attn).forward(hs, pres, {}, state)
+        anchor = (hs, pres)
+        sel0 = list(state["selected"])
+        for L in self.core:
+            hs, pres, _ = Layer(self.weights[L], scale, keep_ffn_side=False,
+                                strict_attn=strict_attn).forward(hs, pres, {}, state)
+        s0 = (hs, pres)
+        sel_p0 = list(state["selected"])
+        mx.eval(*anchor[0], *anchor[1], *s0[0], *s0[1])
+        return {"anchor": anchor, "sel0": sel0, "s0": s0, "sel_p0": sel_p0, "state": state}
+
+    def final_states_from_prefix(self, prefix, scale):
+        """Exact continuation of final_states from a cached eval_prefix_group at self.passes / self.loop."""
+        if not self.stem or self.control:
+            raise ValueError("final_states_from_prefix requires stem=True and control=False")
+        strict_attn = self._strict_attn()
+        anchor = prefix["anchor"]
+        sel0 = prefix["sel0"]
+        state = dict(prefix["state"])
+        hs, pres = prefix["s0"]
+        state["selected"] = list(prefix["sel_p0"])
+        empty_lora = {L: {} for L in self.layers}
+        cd_at = loop_cd_pass(self.loop_cd_omega, self.loop_cd_ref, self.passes)
+        cd_ref = hs if cd_at == 0 else None
+        for p in range(1, self.passes):
+            q = self._q(p)
+            e = self.loop["entry"][q]
+            tau = self._tau(p, self.passes)
+            hs = [
+                entry_forward(
+                    anchor[0][r], hs[r], e, zero=self._zero[q],
+                    entry_gate_mode=self.spec.entry_gate_mode, gs_bias=self.spec.entry_gs_bias,
+                    sinkhorn_iters=self.spec.sinkhorn_iters, tau=tau,
+                    entry_ortho_inj=self.spec.entry_ortho_inj,
+                )
+                for r in range(len(hs))
+            ]
+            if "pre_beta" in e:
+                pres = [entry_pre_forward(anchor[1][r], pres[r], e, zero=self._zero[q]) for r in range(len(pres))]
+            else:
+                pres = anchor[1]
+            state["selected"] = list(sel0)
+            for L in self.core:
+                layer = Layer(self.weights[L], scale, keep_ffn_side=False, strict_attn=strict_attn, tau=tau)
+                hs, pres, _ = layer.forward(hs, pres, self._role_lora(empty_lora, L, p, "core"), state)
+            if p == cd_at:
+                cd_ref = hs
+        if cd_ref is not None:
+            hs = [loop_cd(h, r, self.loop_cd_omega) for h, r in zip(hs, cd_ref)]
+        for L in self.coda:
+            layer = Layer(self.weights[L], scale, keep_ffn_side=False, strict_attn=strict_attn, tau=0.0)
+            hs, pres, _ = layer.forward(hs, pres, self._role_lora(empty_lora, L, 0, "coda"), state)
+        return hs, pres
+
+    def logprobs_from_prefix(self, rows, prefix, scale):
+        """Exact continuation of logprobs_batched from a cached eval_prefix_group at self.passes / self.loop."""
+        hs, pres = self.final_states_from_prefix(prefix, scale)
+        out = []
+        for i, r in enumerate(rows):
+            nll, _, _, _, _ = row_head_tokens(hs[i], pres[i], self.norm, self.cfg["rms_norm_eps"], r["input_ids"],
+                                              r["loss_start"], self.head, lambda x: np.zeros_like(x))
+            out.append(-nll)
+        return out
+
     def logprobs_batched(self, rows, lora, scale):
         hs, pres = self.final_states(rows, lora, scale)
         out = []
@@ -1951,7 +2057,7 @@ class LoopModel(T.Model):
             out.append(-nll)
         return out
 
-    def rows_grads_fn(self, rows, lora, scale, head_fn, *, teacher=False, inter_head_fn=None):
+    def rows_grads_fn(self, rows, lora, scale, head_fn, *, teacher=False, inter_head_fn=None, force_carry=False):
         """Generic looped rows_grads: head_fn(i, h, pre, teacher_state_or_None) -> (d h, d pre, info) per row.
         Optional inter_head_fn(i, pass_idx, h_coda, pre_coda) -> (d h, d pre, info) supports progressive deep
         supervision on intermediate passes 1..passes-2. Returns [(LoRA grads, info)] in row order with
@@ -1961,7 +2067,9 @@ class LoopModel(T.Model):
         if comp is not None:
             state["d_shared_kv"] = [mx.zeros(kv.shape, dtype=mx.float32) for kv in state["shared_kv"]]
         want_inter = inter_head_fn is not None and self.passes >= 3
-        hs, pres, ctx = self._forward_rows(hs, pres, state, lora, scale, keep=True, save_inter=want_inter)
+        hs, pres, ctx = self._forward_rows(
+            hs, pres, state, lora, scale, keep=True, save_inter=want_inter, force_carry=force_carry,
+        )
         if not ctx["visits"]:
             raise ValueError("nothing to train at this depth (stem mode at T = 1)")
         routes = {}
