@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -466,9 +467,21 @@ def _logits(x, head):
     return (x.astype(mx.bfloat16) @ head.T).astype(mx.float32)  # suffix._chunk_logits arithmetic
 
 
-def teacher_topk(model, h, pre, positions, k=128, extra_ids=(), chunk=32):
+def _head_chunk_default(chunk: int | None) -> int:
+    if chunk is None:
+        raw = os.environ.get("EXL3_HEAD_CHUNK")
+        val = int(raw) if (raw is not None and raw.strip()) else 32
+    else:
+        val = int(chunk)
+    if val < 1:
+        raise ValueError(f"EXL3_HEAD_CHUNK must be >= 1, got {val}")
+    return val
+
+
+def teacher_topk(model, h, pre, positions, k=128, extra_ids=(), chunk=None):
     """Teacher top-k token ids / log-probs at the hidden positions `positions` (numpy int), plus the log-probs of
     `extra_ids` (e.g. </think>) there: the frozen-reference half of the looped-Qwen sparse KL anchor."""
+    chunk = _head_chunk_default(chunk)
     hidden = final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])
     rows = hidden[mx.array(np.asarray(positions, np.int32))]
     idx, lp, ex = [], [], []
@@ -485,12 +498,13 @@ def teacher_topk(model, h, pre, positions, k=128, extra_ids=(), chunk=32):
     return cat(idx), cat(lp), cat(ex)
 
 
-def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chunk=32):
+def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chunk=None):
     """Loss and (d h, d pre) of one row's head: sum_t ce_w[t] * NLL_t over the supervised span (ids[loss_start:]) +
     kl['w'] * mean over kl['rel'] positions of the looped-Qwen sparse KL(teacher top-k || student) (with the tail mass)
     + stop['w'] * mean over stop['mask'] positions of relu(logp(stop_id) - teacher logp(stop_id))^2 (the v3 one-sided
     </think> guard). Positions are supervised-span relative. Gradients by autodiff per row chunk (the head and the KL
     are cheap next to the layers), then the VJP of the final collapse."""
+    chunk = _head_chunk_default(chunk)
     ids = [int(t) for t in ids]
     s = len(ids) - 1
     ls = int(loss_start)

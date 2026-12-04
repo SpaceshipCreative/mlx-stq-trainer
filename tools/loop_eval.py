@@ -117,8 +117,9 @@ def base_lora(layers):
 
 
 # ---------------------------------------------------------------------------------------------------------------- scoring
-def head_scores(model, h, pre, item, chunk=32):
+def head_scores(model, h, pre, item, chunk=None):
     """Per supervised position: target log-prob, argmax id; for a choice item the candidates' log-probs at the first."""
+    chunk = LP._head_chunk_default(chunk)
     ids = item["input_ids"]
     s = len(ids) - 1
     ls = int(item["loss_start"])

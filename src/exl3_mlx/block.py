@@ -364,11 +364,25 @@ def expert_slots(idx_np, n_exp):
     return [(t[b[k]:b[k + 1]], j[b[k]:b[k + 1]]) for k in range(n_exp)]
 
 
+def _env_chunk(name: str, default: int, explicit: int | None) -> int:
+    val = default if explicit is None else explicit
+    if explicit is None:
+        raw = os.environ.get(name)
+        if raw is not None and raw.strip():
+            val = int(raw)
+    if val < 1:
+        raise ValueError(f"{name} must be >= 1, got {val}")
+    return int(val)
+
+
 # ---------- the layer ----------
 class Layer:
-    def __init__(self, W: LayerWeights, scale: float, query_chunk=16, token_chunk=1024, expert_chunk=8,
+    def __init__(self, W: LayerWeights, scale: float, query_chunk=None, token_chunk=None, expert_chunk=None,
                  deterministic=True, keep_ffn_side=True, keep_attn_side=False):
-        self.W, self.scale, self.qc, self.tc, self.ec = W, scale, query_chunk, token_chunk, expert_chunk
+        qc = _env_chunk("EXL3_QUERY_CHUNK", 16, query_chunk)
+        tc = _env_chunk("EXL3_TOKEN_CHUNK", 1024, token_chunk)
+        ec = _env_chunk("EXL3_EXPERT_CHUNK", 8, expert_chunk)
+        self.W, self.scale, self.qc, self.tc, self.ec = W, scale, qc, tc, ec
         self.deterministic = deterministic  # P1.6: atomics-free sparse-core window grads
         # keep the forward's (attn_pre, h_mid, xf, post2, comb2) for the backward instead of recomputing A1/core/A2/F1
         # (~160 MB per layer per 3k-token row; values identical: the kernels are deterministic). False = low-mem.

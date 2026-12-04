@@ -13,9 +13,21 @@ with the low-position tie policy (stable argsort), invalid slots last, output SO
 from __future__ import annotations
 
 import math
+import os
 
 import mlx.core as mx
 import numpy as np
+
+
+def _query_chunk_default(query_chunk: int | None) -> int:
+    if query_chunk is None:
+        raw = os.environ.get("EXL3_QUERY_CHUNK")
+        val = int(raw) if (raw is not None and raw.strip()) else 16
+    else:
+        val = int(query_chunk)
+    if val < 1:
+        raise ValueError(f"EXL3_QUERY_CHUNK must be >= 1, got {val}")
+    return val
 
 from .act_quant import quantize_activation
 from .gate import stable_topk_desc
@@ -55,7 +67,8 @@ def _tile(q, window, compressed, selected, sink, start, window_size):
     return out, probs, all_probs[..., -1], keys, wi, valid
 
 
-def core_forward(q, window, compressed, selected, sink, window_size, query_chunk=16):
+def core_forward(q, window, compressed, selected, sink, window_size, query_chunk=None):
+    query_chunk = _query_chunk_default(query_chunk)
     outs = []
     for start in range(0, q.shape[0], query_chunk):
         end = min(start + query_chunk, q.shape[0])
@@ -118,12 +131,13 @@ def _compressed_grad(ds, p, qt, dy, sel, n_rows, scale):
     return (dense[0].T @ qt.reshape(qc * heads, dim)) * scale + dense[1].T @ dy.reshape(qc * heads, dim)
 
 
-def core_backward(cot, q, window, compressed, selected, sink, window_size, query_chunk=16, need_window=True,
+def core_backward(cot, q, window, compressed, selected, sink, window_size, query_chunk=None, need_window=True,
                   deterministic=True, need_compressed=False):
     """Manual VJP (the spec's sparse_attention_backward). Returns (dq [q.dtype], dwindow [window.dtype] or None), plus
     d compressed [C, D] fp32 (NOT cast: the caller sums it over consumer layers and casts once) when need_compressed.
     deterministic (P1.6): window-key gradients as per-tile dense bands + a fixed-order overlap-add (no float atomics);
     False keeps the spec-shaped scatter-add (GPU atomics, order-dependent) for comparison."""
+    query_chunk = _query_chunk_default(query_chunk)
     length = window.shape[0]
     width = min(window_size, length)
     span = -(-(query_chunk + width - 1) // query_chunk) * query_chunk
@@ -201,7 +215,8 @@ def indexer_query_weights(x, qr, iq_b_linear, weights_proj, config, start=0):
     return query, w
 
 
-def indexer_select(query, weights, keys, candidates, config, layer_id, query_chunk=16, return_scores=False):
+def indexer_select(query, weights, keys, candidates, config, layer_id, query_chunk=None, return_scores=False):
+    query_chunk = _query_chunk_default(query_chunk)
     """The discrete half (FrozenIndexer.select) for a CONSUMER layer (candidates given). Returns selected [S, K]
     (and, with return_scores, the raw fp32 index scores [S, C] before the causal/candidate masks: tie diagnostics)."""
     heads, dim = config["index_n_heads"], config["index_head_dim"]
