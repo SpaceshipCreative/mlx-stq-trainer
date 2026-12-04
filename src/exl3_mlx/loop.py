@@ -1334,9 +1334,21 @@ def _logits(x, head):
     return (x.astype(mx.bfloat16) @ head.T).astype(mx.float32)  # suffix._chunk_logits arithmetic
 
 
-def teacher_topk(model, h, pre, positions, k=128, extra_ids=(), chunk=32):
+def _head_async() -> bool:
+    return os.environ.get("EXL3_HEAD_ASYNC", "0").strip().lower() in ("1", "true", "yes")
+
+
+def _head_chunk_default(chunk) -> int:
+    if chunk is not None:
+        return int(chunk)
+    return int(os.environ.get("EXL3_HEAD_CHUNK", "32"))
+
+
+def teacher_topk(model, h, pre, positions, k=128, extra_ids=(), chunk=None):
     """Teacher top-k token ids / log-probs at the hidden positions `positions` (numpy int), plus the log-probs of
     `extra_ids` (e.g. </think>) there: the frozen-reference half of the looped-Qwen sparse KL anchor."""
+    chunk = _head_chunk_default(chunk)
+    use_async = _head_async()
     hidden = final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])
     rows = hidden[mx.array(np.asarray(positions, np.int32))]
     idx, lp, ex = [], [], []
@@ -1348,19 +1360,29 @@ def teacher_topk(model, h, pre, positions, k=128, extra_ids=(), chunk=32):
         lp.append(mx.take_along_axis(lg, top, axis=-1) - lse)
         if extra_ids:
             ex.append(lg[:, mx.array(list(extra_ids))] - lse)
-        mx.eval(idx[-1], lp[-1], *ex[-1:])
+        if use_async:
+            mx.async_eval(idx[-1], lp[-1], *ex[-1:])
+            if len(idx) >= 2:
+                mx.eval(idx[-2], lp[-2], *(ex[-2:-1] if extra_ids else ()))
+        else:
+            mx.eval(idx[-1], lp[-1], *ex[-1:])
+    if use_async and idx:
+        mx.eval(*idx, *lp, *ex)
     cat = lambda xs: mx.concatenate(xs, axis=0) if xs else None  # noqa: E731
     return cat(idx), cat(lp), cat(ex)
 
 
 def teacher_stats(model, h, pre, positions, *, k=128, extra_ids=(), target_ids=None, want_topk=True,
-                  want_entropy=False, chunk=32):
+                  want_entropy=False, chunk=None):
     """Single-pass teacher head evaluation returning (idx, lp, ex, nll_np, ent_np) at `positions`."""
+    chunk = _head_chunk_default(chunk)
+    use_async = _head_async()
     hidden = final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])
     pos_arr = np.asarray(positions, np.int32)
     rows = hidden[mx.array(pos_arr)]
     tgt = None if target_ids is None else np.asarray(target_ids, np.int32)
     idx, lp, ex, nlls, ents = [], [], [], [], []
+    prev_live = []
     for c0 in range(0, rows.shape[0], chunk):
         c1 = min(rows.shape[0], c0 + chunk)
         lg = _logits(rows[c0:c1], model.head)
@@ -1386,7 +1408,15 @@ def teacher_stats(model, h, pre, positions, *, k=128, extra_ids=(), target_ids=N
             ents.append(ent)
             live.append(ents[-1])
         if live:
-            mx.eval(*live)
+            if use_async:
+                mx.async_eval(*live)
+                if len(prev_live) >= 2:
+                    mx.eval(*prev_live[-2])
+                prev_live.append(live)
+            else:
+                mx.eval(*live)
+    if use_async and prev_live:
+        mx.eval(*[arr for grp in prev_live for arr in grp])
     cat = lambda xs: mx.concatenate(xs, axis=0) if xs else None  # noqa: E731
     nll_np = np.array(cat(nlls), np.float32) if nlls else None
     ent_np = np.array(cat(ents), np.float32) if ents else None
@@ -1398,8 +1428,8 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chun
     kl['w'] * mean over kl['rel'] positions of the looped-Qwen sparse KL(teacher top-k || student) (with the tail mass,
     and optional per-token kl['token_w'] for selective entropy-weighted KL) + stop['w'] * mean over stop['mask']
     positions of relu(logp(stop_id) - teacher logp(stop_id))^2 (the v3 one-sided </think> guard)."""
-    if chunk is None:
-        chunk = int(os.environ.get("EXL3_HEAD_CHUNK", "32"))
+    chunk = _head_chunk_default(chunk)
+    use_async = _head_async()
     ids = [int(t) for t in ids]
     s = len(ids) - 1
     ls = int(loss_start)
@@ -1414,6 +1444,7 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chun
     st_mask = np.asarray(stop["mask"], bool) if stop else np.zeros(n, bool)
     n_kl, n_st = max(1, len(kl_rel)), max(1, int(st_mask.sum()))
     parts, ce_parts, kl_parts, st_parts, nll_parts = [], [], [], [], []
+    tot_sync = {"ce": 0.0, "kl": 0.0, "stop": 0.0, "nll": []}
     for c0 in range(0, n, chunk):
         c1 = min(n, c0 + chunk)
         x = rows[c0:c1]
@@ -1453,25 +1484,41 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chun
         outs, (dx,) = mx.vjp(lambda xx: list(f(xx)), [x],
                              [mx.array(1.0), mx.array(0.0), mx.array(0.0), mx.array(0.0), mx.zeros((c1 - c0,))])
         _, ce, klv, stv, nll = outs
-        mx.async_eval(dx, ce, klv, stv, nll)
-        if len(parts) >= 2:
-            mx.eval(parts[-2])
-        parts.append(dx)
-        ce_parts.append(ce)
-        kl_parts.append(klv)
-        st_parts.append(stv)
-        nll_parts.append(nll)
-    ce_tot_mx = sum(ce_parts[1:], ce_parts[0]) if ce_parts else mx.array(0.0)
-    kl_tot_mx = sum(kl_parts[1:], kl_parts[0]) if kl_parts else mx.array(0.0)
-    st_tot_mx = sum(st_parts[1:], st_parts[0]) if st_parts else mx.array(0.0)
-    nll_all_mx = nll_parts[0] if len(nll_parts) == 1 else mx.concatenate(nll_parts, axis=0)
-    mx.eval(*parts, ce_tot_mx, kl_tot_mx, st_tot_mx, nll_all_mx)
-    tot = {
-        "ce": float(ce_tot_mx.item()),
-        "kl": float(kl_tot_mx.item()),
-        "stop": float(st_tot_mx.item()),
-        "nll": np.array(nll_all_mx, np.float32),
-    }
+        if use_async:
+            mx.async_eval(dx, ce, klv, stv, nll)
+            if len(parts) >= 2:
+                mx.eval(parts[-2])
+            parts.append(dx)
+            ce_parts.append(ce)
+            kl_parts.append(klv)
+            st_parts.append(stv)
+            nll_parts.append(nll)
+        else:
+            mx.eval(dx, ce, klv, stv, nll)
+            parts.append(dx)
+            tot_sync["ce"] += float(ce.item())
+            tot_sync["kl"] += float(klv.item())
+            tot_sync["stop"] += float(stv.item())
+            tot_sync["nll"].append(np.array(nll, np.float32))
+    if use_async:
+        ce_tot_mx = sum(ce_parts[1:], ce_parts[0]) if ce_parts else mx.array(0.0)
+        kl_tot_mx = sum(kl_parts[1:], kl_parts[0]) if kl_parts else mx.array(0.0)
+        st_tot_mx = sum(st_parts[1:], st_parts[0]) if st_parts else mx.array(0.0)
+        nll_all_mx = nll_parts[0] if len(nll_parts) == 1 else mx.concatenate(nll_parts, axis=0)
+        mx.eval(*parts, ce_tot_mx, kl_tot_mx, st_tot_mx, nll_all_mx)
+        tot = {
+            "ce": float(ce_tot_mx.item()),
+            "kl": float(kl_tot_mx.item()),
+            "stop": float(st_tot_mx.item()),
+            "nll": np.array(nll_all_mx, np.float32),
+        }
+    else:
+        tot = {
+            "ce": tot_sync["ce"],
+            "kl": tot_sync["kl"],
+            "stop": tot_sync["stop"],
+            "nll": np.concatenate(tot_sync["nll"]) if tot_sync["nll"] else np.zeros((0,), np.float32),
+        }
     drows = mx.concatenate(parts, axis=0).astype(hidden.dtype)
     dhidden = mx.concatenate([mx.zeros((ls - 1, *hidden.shape[1:]), dtype=hidden.dtype), drows], axis=0)
     _, (dh, dpre) = mx.vjp(lambda a, b: final_collapse(a, b, model.norm, model.cfg["rms_norm_eps"]), [h, pre],
@@ -1985,10 +2032,10 @@ class LoopModel(T.Model):
         mx.eval(*anchor[0], *anchor[1], *s0[0], *s0[1])
         return {"anchor": anchor, "sel0": sel0, "s0": s0, "sel_p0": sel_p0, "state": state}
 
-    def logprobs_from_prefix(self, rows, prefix, scale):
-        """Exact continuation of logprobs_batched from a cached eval_prefix_group at self.passes / self.loop."""
+    def final_states_from_prefix(self, prefix, scale):
+        """Exact continuation of final_states from a cached eval_prefix_group at self.passes / self.loop."""
         if not self.stem or self.control:
-            raise ValueError("logprobs_from_prefix requires stem=True and control=False")
+            raise ValueError("final_states_from_prefix requires stem=True and control=False")
         strict_attn = self._strict_attn()
         anchor = prefix["anchor"]
         sel0 = prefix["sel0"]
@@ -2026,6 +2073,11 @@ class LoopModel(T.Model):
         for L in self.coda:
             layer = Layer(self.weights[L], scale, keep_ffn_side=False, strict_attn=strict_attn, tau=0.0)
             hs, pres, _ = layer.forward(hs, pres, self._role_lora(empty_lora, L, 0, "coda"), state)
+        return hs, pres
+
+    def logprobs_from_prefix(self, rows, prefix, scale):
+        """Exact continuation of logprobs_batched from a cached eval_prefix_group at self.passes / self.loop."""
+        hs, pres = self.final_states_from_prefix(prefix, scale)
         out = []
         for i, r in enumerate(rows):
             nll, _, _, _, _ = row_head_tokens(hs[i], pres[i], self.norm, self.cfg["rms_norm_eps"], r["input_ids"],

@@ -1789,4 +1789,55 @@ def test_r6_speed_phase1_exactness_wp0_wp3_wp4_wp5(tmp_path, monkeypatch):
     )
     rec = tr.train_step()
     assert "prof" in rec and "t_head" in rec["prof"] and "t_rows_grads" in rec["prof"] and "t_optimizer" in rec["prof"]
+    assert "t_backbone_fwd_bwd" in rec["prof"] and "t_opdvr_teacher" in rec["prof"]
+    assert abs((rec["prof"]["t_backbone_fwd_bwd"] + rec["prof"]["t_head"]) - rec["prof"]["t_rows_grads"]) < 1e-3
     assert "qmm_host_calls" in rec["prof"]
+
+    # EXL3_HEAD_ASYNC=0 vs 1 parity on teacher_topk, teacher_stats, and head_ce_kl
+    pos_arr = np.arange(ls - 1, ls - 1 + n, dtype=np.int32)
+    tgt_arr = np.asarray(ids[ls:], dtype=np.int32)
+    monkeypatch.setenv("EXL3_HEAD_CHUNK", "4")
+    monkeypatch.setenv("EXL3_HEAD_ASYNC", "0")
+    tk0 = LP.teacher_topk(m, h[0], pre[0], pos_arr, k=8, extra_ids=(STOP,))
+    ts0 = LP.teacher_stats(m, h[0], pre[0], pos_arr, k=8, extra_ids=(STOP,), target_ids=tgt_arr, want_entropy=True)
+    dh_sync, _, inf_sync = LP.head_ce_kl(m, h[0], pre[0], ids, ls, ce_w=ce_w)
+    monkeypatch.setenv("EXL3_HEAD_ASYNC", "1")
+    tk1 = LP.teacher_topk(m, h[0], pre[0], pos_arr, k=8, extra_ids=(STOP,))
+    ts1 = LP.teacher_stats(m, h[0], pre[0], pos_arr, k=8, extra_ids=(STOP,), target_ids=tgt_arr, want_entropy=True)
+    dh_async, _, inf_async = LP.head_ce_kl(m, h[0], pre[0], ids, ls, ce_w=ce_w)
+    assert np.array_equal(np.array(tk0[0]), np.array(tk1[0]))
+    assert np.allclose(np.array(tk0[1], np.float32), np.array(tk1[1], np.float32), atol=1e-6)
+    assert np.allclose(ts0[3], ts1[3], atol=1e-6) and np.allclose(ts0[4], ts1[4], atol=1e-6)
+    assert abs(inf_sync["ce_sum"] - inf_async["ce_sum"]) < 1e-6
+    assert np.allclose(np.array(dh_sync.astype(mx.float32), np.float32),
+                       np.array(dh_async.astype(mx.float32), np.float32), atol=1e-6)
+
+    # WP5 t1_cache key must differentiate loss_start and loss_mask
+    r_alt = dict(sup[0])
+    r_alt["loss_start"] = int(r_alt["loss_start"]) + 1
+    cache_check = {}
+    S.val_nll_all_arms(m, [sup[0]], [1, 2], scale=2.0, t1_cache=cache_check)
+    S.val_nll_all_arms(m, [r_alt], [1, 2], scale=2.0, t1_cache=cache_check)
+    assert len(cache_check) == 2
+
+    # final_states_from_prefix exact parity against final_states (for loop_eval shared prefix)
+    pfx = m.eval_prefix_group(sup[:2], scale=2.0)
+    m.passes = 2
+    hs_ref, pres_ref = m.final_states(sup[:2], {L: {} for L in m.layers}, 2.0)
+    hs_pfx, pres_pfx = m.final_states_from_prefix(pfx, 2.0)
+    for hr, hp in zip(hs_ref, hs_pfx):
+        assert np.allclose(np.array(hr.astype(mx.float32), np.float32),
+                           np.array(hp.astype(mx.float32), np.float32), atol=1e-6)
+
+    # loop_speed_ab.py: NaN -> inf (never 0.0!), update-norm L2 catches drift, 3-variant fast default
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+    import loop_speed_ab as ab  # noqa: E402
+    assert ab.FAST_DEFAULT_NAMES == ("off", "off_repeat", "combined")
+    ref_d = {"w": np.array([1.0, 2.0], dtype=np.float32)}
+    nan_d = {"w": np.array([1.0, float("nan")], dtype=np.float32)}
+    assert not np.isfinite(ab.max_rel_l2(ref_d, nan_d))
+    init_d = {"w": np.array([1.0, 2.0], dtype=np.float32)}
+    step_ref = {"w": np.array([1.001, 2.0], dtype=np.float32)}
+    step_bad = {"w": np.array([1.002, 2.0], dtype=np.float32)}
+    assert ab.max_rel_update_l2(init_d, step_ref, step_bad) > 0.99
+    assert ab.max_rel_update_l2(init_d, step_ref, step_ref) == 0.0

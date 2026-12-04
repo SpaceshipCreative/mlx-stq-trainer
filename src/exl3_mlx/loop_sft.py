@@ -238,6 +238,8 @@ def redi_critical_token_loss(model, h, pre, ids, loss_start, error_mask, *, weig
     rows = hidden[ls - 1:s]
     tgt = np.asarray(ids[ls:], np.int32)
     parts, lv_parts = [], []
+    use_async = LP._head_async()
+    tot_loss_sync = 0.0
     for c0 in range(0, n, chunk):
         c1 = min(n, c0 + chunk)
         x = rows[c0:c1]
@@ -254,14 +256,22 @@ def redi_critical_token_loss(model, h, pre, ids, loss_start, error_mask, *, weig
             return mx.sum(per_tok * m_c) / float(active_sum)
 
         (lv,), (dx,) = mx.vjp(_f, [x], [mx.array(float(weight), dtype=mx.float32)])
-        mx.async_eval(lv, dx)
-        if len(parts) >= 2:
-            mx.eval(parts[-2])
-        parts.append(dx)
-        lv_parts.append(lv)
-    lv_tot = sum(lv_parts[1:], lv_parts[0]) if lv_parts else mx.array(0.0)
-    mx.eval(*parts, lv_tot)
-    tot_loss = float(lv_tot.item())
+        if use_async:
+            mx.async_eval(lv, dx)
+            if len(parts) >= 2:
+                mx.eval(parts[-2])
+            parts.append(dx)
+            lv_parts.append(lv)
+        else:
+            mx.eval(lv, dx)
+            parts.append(dx)
+            tot_loss_sync += float(lv.item())
+    if use_async:
+        lv_tot = sum(lv_parts[1:], lv_parts[0]) if lv_parts else mx.array(0.0)
+        mx.eval(*parts, lv_tot)
+        tot_loss = float(lv_tot.item())
+    else:
+        tot_loss = tot_loss_sync
     drows = mx.concatenate(parts, axis=0).astype(hidden.dtype)
     dhidden = mx.concatenate([mx.zeros((ls - 1, *hidden.shape[1:]), dtype=hidden.dtype), drows], axis=0)
     _, (dh, dpre) = mx.vjp(lambda a, b: LP.final_collapse(a, b, model.norm, model.cfg["rms_norm_eps"]),
@@ -291,6 +301,8 @@ def opdvr_cross_loop_loss(model, h, pre, ids, loss_start, *, teacher_idx, teache
     hidden = LP.final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])
     rows = hidden[ls - 1:s]
     parts, lv_parts = [], []
+    use_async = LP._head_async()
+    tot_rkl_sync = 0.0
     for c0 in range(0, n, chunk):
         c1 = min(n, c0 + chunk)
         x = rows[c0:c1]
@@ -318,14 +330,22 @@ def opdvr_cross_loop_loss(model, h, pre, ids, loss_start, *, teacher_idx, teache
             return mx.sum(per_tok) / float(denom)
 
         (lv,), (dx,) = mx.vjp(_f, [x], [mx.array(float(weight), dtype=mx.float32)])
-        mx.async_eval(lv, dx)
-        if len(parts) >= 2:
-            mx.eval(parts[-2])
-        parts.append(dx)
-        lv_parts.append(lv)
-    lv_tot = sum(lv_parts[1:], lv_parts[0]) if lv_parts else mx.array(0.0)
-    mx.eval(*parts, lv_tot)
-    tot_rkl = float(lv_tot.item())
+        if use_async:
+            mx.async_eval(lv, dx)
+            if len(parts) >= 2:
+                mx.eval(parts[-2])
+            parts.append(dx)
+            lv_parts.append(lv)
+        else:
+            mx.eval(lv, dx)
+            parts.append(dx)
+            tot_rkl_sync += float(lv.item())
+    if use_async:
+        lv_tot = sum(lv_parts[1:], lv_parts[0]) if lv_parts else mx.array(0.0)
+        mx.eval(*parts, lv_tot)
+        tot_rkl = float(lv_tot.item())
+    else:
+        tot_rkl = tot_rkl_sync
     drows = mx.concatenate(parts, axis=0).astype(hidden.dtype)
     dhidden = mx.concatenate([mx.zeros((ls - 1, *hidden.shape[1:]), dtype=hidden.dtype), drows], axis=0)
     _, (dh, dpre) = mx.vjp(lambda a, b: LP.final_collapse(a, b, model.norm, model.cfg["rms_norm_eps"]),
@@ -409,6 +429,8 @@ def rltt_sapo_loss(model, h, pre, ids, loss_start, *, old_logp, advantage: float
     tgt = np.asarray(ids[ls:], np.int32)
     adv_f = float(advantage)
     parts, lv_parts = [], []
+    use_async = LP._head_async()
+    tot_loss_sync = 0.0
     for c0 in range(0, n, chunk):
         c1 = min(n, c0 + chunk)
         x = rows[c0:c1]
@@ -425,14 +447,22 @@ def rltt_sapo_loss(model, h, pre, ids, loss_start, *, old_logp, advantage: float
             return -mx.sum(adv_f * gate * m_c) / float(denom)
 
         (lv,), (dx,) = mx.vjp(_f, [x], [mx.array(float(weight), dtype=mx.float32)])
-        mx.async_eval(lv, dx)
-        if len(parts) >= 2:
-            mx.eval(parts[-2])
-        parts.append(dx)
-        lv_parts.append(lv)
-    lv_tot = sum(lv_parts[1:], lv_parts[0]) if lv_parts else mx.array(0.0)
-    mx.eval(*parts, lv_tot)
-    tot_loss = float(lv_tot.item())
+        if use_async:
+            mx.async_eval(lv, dx)
+            if len(parts) >= 2:
+                mx.eval(parts[-2])
+            parts.append(dx)
+            lv_parts.append(lv)
+        else:
+            mx.eval(lv, dx)
+            parts.append(dx)
+            tot_loss_sync += float(lv.item())
+    if use_async:
+        lv_tot = sum(lv_parts[1:], lv_parts[0]) if lv_parts else mx.array(0.0)
+        mx.eval(*parts, lv_tot)
+        tot_loss = float(lv_tot.item())
+    else:
+        tot_loss = tot_loss_sync
     drows = mx.concatenate(parts, axis=0).astype(hidden.dtype)
     dhidden = mx.concatenate([mx.zeros((ls - 1, *hidden.shape[1:]), dtype=hidden.dtype), drows], axis=0)
     _, (dh, dpre) = mx.vjp(lambda a, b: LP.final_collapse(a, b, model.norm, model.cfg["rms_norm_eps"]),
@@ -1129,6 +1159,7 @@ class LoopSFT:
         qmm_calls0 = int(_block.STATS.get("qmm_host_calls", 0))
         t_head_acc = [0.0]
         t_rows_grads_acc = 0.0
+        t_opdvr_teacher_acc = 0.0
         acc, metrics, depths, rdivs, rlds = None, [], [], [], []
         famo_w = self.famo.weights() if self.famo is not None else {}
         m.lam_router_div = float(cfg.lam_router_div) * famo_w.get("router_div", 1.0)
@@ -1138,7 +1169,12 @@ class LoopSFT:
         m.rld_ceiling = float(cfg.rld_ceiling)
         try:
             for g_idx, (rows, depth) in enumerate(self.plan(self.step)):
-                opdvr_teachers = self._compute_opdvr_teachers(rows) if cfg.stage == "opdvr" else None
+                if cfg.stage == "opdvr":
+                    top0 = time.perf_counter()
+                    opdvr_teachers = self._compute_opdvr_teachers(rows)
+                    t_opdvr_teacher_acc += time.perf_counter() - top0
+                else:
+                    opdvr_teachers = None
                 advantages = None
                 if cfg.stage == "rltt_sapo":
                     if all(r.get("advantage") is not None for r in rows):
@@ -1246,7 +1282,9 @@ class LoopSFT:
             for k in _block.PROF
             if _block.PROF[k] - prof0.get(k, 0.0) > 1e-6
         }
+        prof_delta["t_backbone_fwd_bwd"] = round(max(0.0, float(t_rows_grads_acc - t_head_acc[0])), 4)
         prof_delta["t_head"] = round(float(t_head_acc[0]), 4)
+        prof_delta["t_opdvr_teacher"] = round(float(t_opdvr_teacher_acc), 4)
         prof_delta["t_rows_grads"] = round(float(t_rows_grads_acc), 4)
         prof_delta["t_optimizer"] = round(float(t_opt_s), 4)
         prof_delta["qmm_host_calls"] = int(_block.STATS.get("qmm_host_calls", 0)) - qmm_calls0
@@ -1485,34 +1523,61 @@ def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_
 
 def val_nll_all_arms(model, rows, depths, scale=2.0, batch=2, *, batch_tokens=0, control=False,
                      t1_cache=None):
-    """Evaluate all val arms (depths, gates0, anchor_only) sharing the exact frozen prefix once per group.
-    Optionally caches the checkpoint-independent T=1 stock NLL in `t1_cache` keyed by row digest."""
+    """Evaluate all val arms (depths, gates0, anchor_only) sharing the exact frozen prefix **group-outer,
+    arms-inner** so only one group's prefix lives in VRAM at a time. Caches checkpoint-independent T=1
+    stock NLL in ``t1_cache`` keyed by ``(input_ids, loss_start, loss_mask, scale)``."""
     if control or not getattr(model, "stem", False):
         nll = val_nll(model, rows, depths, scale, batch, batch_tokens=batch_tokens)
         return nll, None, None
     groups = pass_groups(rows, batch, batch_tokens)
-    prefixes = [model.eval_prefix_group(grp, scale) for grp in groups]
     row_key = None
     if t1_cache is not None:
-        row_key = hashlib.sha256(
-            json.dumps([[int(x) for x in r["input_ids"]] for r in rows]).encode()
-        ).hexdigest()[:16]
+        sig = [
+            [
+                [int(x) for x in r["input_ids"]],
+                int(r["loss_start"]),
+                [int(x) for x in r["loss_mask"]] if r.get("loss_mask") is not None else None,
+            ]
+            for r in rows
+        ]
+        row_key = hashlib.sha256(json.dumps({"scale": float(scale), "rows": sig}).encode()).hexdigest()[:24]
+
     run_depths = list(depths)
     nll = {}
     if 1 in run_depths and t1_cache is not None and row_key in t1_cache:
         nll[1] = t1_cache[row_key]
         run_depths = [t for t in run_depths if t != 1]
-    if run_depths:
-        nll.update(val_nll(model, rows, run_depths, scale, batch, batch_tokens=batch_tokens, prefixes=prefixes))
+
+    loop_ts = [t for t in depths if t >= 2]
+    vals_by_depth = {int(t): [] for t in run_depths}
+    g0_vals, anc_vals = [], []
+    keep, keep_loop = model.passes, model.loop
+    zero_loop = LP.zero_loop(keep_loop) if loop_ts else None
+    anc_loop = LP.anchor_only_loop(keep_loop) if loop_ts else None
+    try:
+        for grp in groups:
+            pfx = model.eval_prefix_group(grp, scale)
+            for t in run_depths:
+                model.set_loop(keep_loop)
+                model.passes = int(t)
+                vals_by_depth[int(t)].extend(_mean_nll_from_lps(grp, model.logprobs_from_prefix(grp, pfx, scale)))
+            if loop_ts:
+                model.passes = 2
+                model.set_loop(zero_loop)
+                g0_vals.extend(_mean_nll_from_lps(grp, model.logprobs_from_prefix(grp, pfx, scale)))
+                model.set_loop(anc_loop)
+                anc_vals.extend(_mean_nll_from_lps(grp, model.logprobs_from_prefix(grp, pfx, scale)))
+            del pfx
+    finally:
+        model.passes = keep
+        model.set_loop(keep_loop)
+
+    for t in run_depths:
+        nll[int(t)] = float(np.mean(vals_by_depth[int(t)])) if vals_by_depth[int(t)] else None
     if 1 in nll and t1_cache is not None and row_key is not None:
         t1_cache[row_key] = nll[1]
-    loop_ts = [t for t in depths if t >= 2]
-    g0 = anc = None
-    if loop_ts:
-        g0 = val_nll(model, rows, [2], scale, batch, zero_gates=True, batch_tokens=batch_tokens,
-                     prefixes=prefixes)[2]
-        anc = val_nll(model, rows, [2], scale, batch, batch_tokens=batch_tokens,
-                      ablate=LP.anchor_only_loop, prefixes=prefixes)
+    g0 = float(np.mean(g0_vals)) if (loop_ts and g0_vals) else None
+    anc = {2: float(np.mean(anc_vals)) if anc_vals else None} if loop_ts else None
     return nll, g0, anc
 
 

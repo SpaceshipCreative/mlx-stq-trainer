@@ -117,14 +117,17 @@ def base_lora(layers):
 
 
 # ---------------------------------------------------------------------------------------------------------------- scoring
-def head_scores(model, h, pre, item, chunk=32):
+def head_scores(model, h, pre, item, chunk=None):
     """Per supervised position: target log-prob, argmax id; for a choice item the candidates' log-probs at the first."""
+    chunk = LP._head_chunk_default(chunk)
+    use_async = LP._head_async()
     ids = item["input_ids"]
     s = len(ids) - 1
     ls = int(item["loss_start"])
     hidden = final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])[ls - 1:s]
     targets = np.asarray(ids[ls:], np.int64)
     lp, am, cand, stp = [], [], None, []
+    lp_mx, am_mx, stp_mx = [], [], []
     for c0 in range(0, hidden.shape[0], chunk):
         x = hidden[c0:c0 + chunk]
         logits = (x.astype(mx.bfloat16) @ model.head.T).astype(mx.float32)  # suffix._chunk_logits arithmetic
@@ -134,13 +137,28 @@ def head_scores(model, h, pre, item, chunk=32):
         a = mx.argmax(logits, axis=-1)
         if c0 == 0 and item["kind"] == "choice":
             cand = np.array(logits[0, mx.array(item["candidates"])] - lse[0], np.float64)
-        if item["kind"] == "stop":
-            sl = logits[:, int(item["stop_id"])] - lse
-            mx.eval(sl)
-            stp.append(np.array(sl, np.float64))
-        mx.eval(tl, a)
-        lp.append(np.array(tl, np.float64))
-        am.append(np.array(a, np.int64))
+        sl = logits[:, int(item["stop_id"])] - lse if item["kind"] == "stop" else None
+        if use_async:
+            mx.async_eval(tl, a, *([sl] if sl is not None else ()))
+            if len(lp_mx) >= 2:
+                mx.eval(lp_mx[-2], am_mx[-2], *([stp_mx[-2]] if stp_mx else ()))
+            lp_mx.append(tl)
+            am_mx.append(a)
+            if sl is not None:
+                stp_mx.append(sl)
+        else:
+            if sl is not None:
+                mx.eval(sl)
+                stp.append(np.array(sl, np.float64))
+            mx.eval(tl, a)
+            lp.append(np.array(tl, np.float64))
+            am.append(np.array(a, np.int64))
+    if use_async:
+        if lp_mx:
+            mx.eval(*lp_mx, *am_mx, *stp_mx)
+            lp = [np.array(x, np.float64) for x in lp_mx]
+            am = [np.array(x, np.int64) for x in am_mx]
+            stp = [np.array(x, np.float64) for x in stp_mx]
     lp, am = np.concatenate(lp), np.concatenate(am)
     out = {"id": item["id"], "task": item["task"], "kind": item["kind"], "nll": float(-lp.mean()),
            "n_tokens": int(lp.size)}
@@ -237,6 +255,59 @@ def cached_results(f, fm, ident, n):
         return None
     res = [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
     return res if len(res) == n else None
+
+
+def _prepare_stem_arm(model, arm):
+    """Prepare a stem-mode / base arm descriptor for shared-prefix evaluation, or return None if not eligible."""
+    if arm["kind"] == "base":
+        return {"arm": arm, "scale": 0.0, "passes": 1, "spec": model.spec, "loop": None,
+                "omega": 0.0, "ref": "prev"}
+    if arm["kind"] not in LOOP_KINDS:
+        return None
+    if (adapter_dir(arm["path"]) / "adapter_config.json").exists():
+        return None
+    spec, loop = LP.load_loop(Path(arm["path"]) / "loop", block.SITES)
+    if spec.core != model.spec.core or spec.lora_mode != "stem":
+        return None
+    lcfg = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())
+    if bool(lcfg.get("training", {}).get("cfg", {}).get("control", False)):
+        return None
+    scale = float(lcfg.get("training", {}).get("cfg", {}).get("scale", 2.0))
+    if arm["kind"] in ("loop0", "loopanc"):
+        loop = (LP.zero_loop if arm["kind"] == "loop0" else LP.anchor_only_loop)(loop)
+    passes = int(arm["T"] or spec.passes)
+    if arm["kind"] == "loopcd" and passes < 2:
+        raise SystemExit(f"arm {arm['name']}: LoopCD needs a loop at T >= 2")
+    return {"arm": arm, "scale": scale, "passes": passes, "spec": spec, "loop": loop,
+            "omega": float(arm.get("omega", 0.0)), "ref": arm.get("ref", "prev")}
+
+
+def run_arms_shared_prefix(model, pending_arms, items, rows, batch, log, batch_tokens=0):
+    """Evaluate multiple stem-mode / base arms group-outer, arms-inner sharing the exact adapter-free prefix."""
+    descs = [_prepare_stem_arm(model, a) for a in pending_arms]
+    if any(d is None for d in descs):
+        return None
+    results = {d["arm"]["name"]: [] for d in descs}
+    t0 = time.perf_counter()
+    model.control = False
+    for k, (b0, b1) in enumerate(batches(rows, batch, batch_tokens)):
+        chunk_items, chunk_rows = items[b0:b1], rows[b0:b1]
+        pfx = model.eval_prefix_group(chunk_rows, scale=0.0)
+        for d in descs:
+            model.spec = d["spec"]
+            model.loop_cd_omega, model.loop_cd_ref = d["omega"], d["ref"]
+            model.passes = d["passes"]
+            if d["loop"] is not None:
+                model.set_loop(d["loop"])
+            hs, pres = model.final_states_from_prefix(pfx, d["scale"])
+            out = results[d["arm"]["name"]]
+            for it, h, p in zip(chunk_items, hs, pres):
+                out.append(head_scores(model, h, p, it))
+        del pfx
+        if k % 5 == 0:
+            log({"shared_prefix_batch": k, "done_items": b1, "of": len(items),
+                 "arms": len(descs), "s": round(time.perf_counter() - t0, 1)})
+    return results
 
 
 def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
@@ -410,6 +481,7 @@ def main():
          "entries_sha256": entries_sha, "producers": producers, "fast": fast})
     results = {}
     items_sha = T.file_sha256(a.items)
+    pending = []
     for arm in arms:
         f = out / f"results-{arm['name']}.jsonl"
         fm = out / f"results-{arm['name']}.meta.json"
@@ -422,14 +494,32 @@ def main():
             continue
         if f.exists():
             log({"arm": arm["name"], "stale": str(f), "recomputing": "provenance differs or missing"})
-        t1 = time.perf_counter()
-        res = run_arm(model, arm, items, rows, a.batch, log, a.batch_tokens)
-        fm.unlink(missing_ok=True)
-        f.write_text("".join(json.dumps(r) + "\n" for r in res))
-        fm.write_text(json.dumps(ident) + "\n")
-        results[arm["name"]] = res
-        log({"arm": arm["name"], "done": len(res), "s": round(time.perf_counter() - t1, 1),
-             "peak_gib": mx.get_peak_memory() / 2**30})
+        pending.append((arm, f, fm, ident))
+    shared_res = None
+    if len(pending) >= 2 and getattr(model, "stem", False):
+        t_sh = time.perf_counter()
+        shared_res = run_arms_shared_prefix(
+            model, [x[0] for x in pending], items, rows, a.batch, log, a.batch_tokens
+        )
+        if shared_res is not None:
+            for arm, f, fm, ident in pending:
+                res = shared_res[arm["name"]]
+                fm.unlink(missing_ok=True)
+                f.write_text("".join(json.dumps(r) + "\n" for r in res))
+                fm.write_text(json.dumps(ident) + "\n")
+                results[arm["name"]] = res
+            log({"shared_prefix_done": len(pending), "s": round(time.perf_counter() - t_sh, 1),
+                 "peak_gib": mx.get_peak_memory() / 2**30})
+    if shared_res is None:
+        for arm, f, fm, ident in pending:
+            t1 = time.perf_counter()
+            res = run_arm(model, arm, items, rows, a.batch, log, a.batch_tokens)
+            fm.unlink(missing_ok=True)
+            f.write_text("".join(json.dumps(r) + "\n" for r in res))
+            fm.write_text(json.dumps(ident) + "\n")
+            results[arm["name"]] = res
+            log({"arm": arm["name"], "done": len(res), "s": round(time.perf_counter() - t1, 1),
+                 "peak_gib": mx.get_peak_memory() / 2**30})
     summ = summarize(results, names, a.control)
     summ["arms_spec"] = arms
     summ["items"] = {"path": a.items, "sha256": items_sha, "n": len(items)}
