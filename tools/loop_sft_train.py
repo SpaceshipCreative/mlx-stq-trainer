@@ -51,6 +51,9 @@ def parse_args(argv=None):
     ap.add_argument("--gate-lr-mult", type=float, default=20.0,
                     help="entry gates gs/gm train at lr * this; Adam caps a zero-init gate at sum(lr_t), so at 1x the "
                          "gate cannot pass ~0.017 in 300 steps (docs/LOOP_SFT.md)")
+    ap.add_argument("--entry-aux-lr-mult", type=float, default=0.0,
+                    help="> 0: LR mult for non-carry entry scalars (norm_s, norm_a, h_loop, gm) so high --gate-lr-mult "
+                         "applies only to gs/tau_gs_delta/pre_beta")
     ap.add_argument("--lora-lr", type=float, default=3e-5, help="core / coda LoRA")
     ap.add_argument("--lora-b-lr-mult", type=float, default=1.0,
                     help="LoRA+ LR multiplier on *.lora_b (1.0 = v1 default; 10.0 = R6 v2)")
@@ -355,6 +358,7 @@ def build_cfg(a, spec):
         steps=a.steps, rows_per_step=a.rows_per_step, rows_per_pass=a.rows_per_pass,
         pass_tokens=a.pass_tokens, max_train_passes=a.max_train_passes, t2_prob=a.t2_prob,
         ret_frac=a.ret_frac, lr=a.lr, gate_lr_mult=a.gate_lr_mult,
+        entry_aux_lr_mult=a.entry_aux_lr_mult,
         lora_lr=a.lora_lr, lora_b_lr_mult=a.lora_b_lr_mult, router_lr=a.router_lr,
         wd=a.wd, warmup_frac=a.warmup_frac, min_lr_ratio=a.min_lr_ratio, clip=a.clip, gate_clip=a.gate_clip,
         lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all, kl_window=a.kl_window, kl_topk=a.kl_topk,

@@ -59,6 +59,7 @@ class SFTConfig:
     ret_frac: float = 0.25
     lr: float = 1e-4
     gate_lr_mult: float = 20.0  # entry gates gs / gm train at lr * gate_lr_mult (see the module doc)
+    entry_aux_lr_mult: float = 0.0  # > 0: decouple non-carry entry scalars (norm_s/norm_a/h_loop/gm) from gate_lr_mult
     lora_lr: float = 3e-5
     lora_b_lr_mult: float = 1.0  # LoRA+ multiplier on *.lora_b (1.0 = v1 default; 10.0 = R6 v2)
     router_lr: float = 0.0  # > 0: dedicated lr for router_bias / IterAdaLN / mHC deltas / tau_lora_scale / halt
@@ -738,6 +739,8 @@ def lr_groups(cfg, mult, lora_mult=None, *, step=None):
             return 0.0
         m_val = lora_mult if is_body else entry_mult
         if LP.is_gate_key(k):
+            if float(cfg.entry_aux_lr_mult) > 0.0 and param_group_of(k) != "gate_gs":
+                return cfg.lr * float(cfg.entry_aux_lr_mult) * m_val
             return cfg.lr * gate_mult * m_val
         if LP.is_router_or_adaln_key(k):
             base = cfg.router_lr if cfg.router_lr > 0 else (cfg.lr if k.startswith("loop.halt.") else cfg.lora_lr)
