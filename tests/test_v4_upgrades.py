@@ -215,6 +215,36 @@ def test_guard_eos_and_long_row_cap_and_wp5_parity(tmp_path: Path):
         "--kl-stride", "64", "--guard-eos", "--anchor-dropout", "0.25",
         "--long-row-tokens", "4096", "--long-row-max-passes", "2",
         "--warmup-frac", "0.08", "--min-lr-ratio", "0.05",
+        "--entry-aux-lr-mult", "3.0",
     ])
     assert args.kl_stride == 64 and args.guard_eos is True and args.anchor_dropout == 0.25
     assert args.long_row_tokens == 4096 and args.warmup_frac == 0.08 and args.min_lr_ratio == 0.05
+    assert args.entry_aux_lr_mult == 3.0
+
+
+def test_entry_aux_lr_mult_decouples_gs_from_norms_and_h_loop():
+    # Default (0.0): legacy behavior — all is_gate_key share gate_lr_mult
+    cfg_leg = S.SFTConfig(steps=150, lr=3e-4, gate_lr_mult=40.0, phase_a_steps=30, phase_a_gate_lr_mult=60.0)
+    lr_leg, _ = S.lr_groups(cfg_leg, 1.0, step=0)
+    assert lr_leg("loop.entry.p1.gs") == pytest.approx(3e-4 * 60.0)
+    assert lr_leg("loop.entry.p1.norm_s") == pytest.approx(3e-4 * 60.0)
+
+    # Decoupled (3.0): gs/tau_gs_delta/pre_beta get 60x (Phase A) / 40x (Phase B), while norm_s/norm_a/h_loop/gm stay 3x
+    cfg = S.SFTConfig(
+        steps=150, lr=3e-4, gate_lr_mult=40.0, entry_aux_lr_mult=3.0,
+        phase_a_steps=30, phase_a_gate_lr_mult=60.0,
+    )
+    lr_a, _ = S.lr_groups(cfg, 1.0, step=10)
+    assert lr_a("loop.entry.p1.gs") == pytest.approx(3e-4 * 60.0)
+    assert lr_a("loop.entry.p1.tau_gs_delta") == pytest.approx(3e-4 * 60.0)
+    assert lr_a("loop.entry.p1.pre_beta") == pytest.approx(3e-4 * 60.0)
+    assert lr_a("loop.entry.p1.norm_s") == pytest.approx(3e-4 * 3.0)
+    assert lr_a("loop.entry.p1.norm_a") == pytest.approx(3e-4 * 3.0)
+    assert lr_a("loop.entry.p1.h_loop") == pytest.approx(3e-4 * 3.0)
+    assert lr_a("loop.entry.p1.gm") == pytest.approx(3e-4 * 3.0)
+
+    lr_b, _ = S.lr_groups(cfg, 1.0, step=40)
+    assert lr_b("loop.entry.p1.gs") == pytest.approx(3e-4 * 40.0)
+    assert lr_b("loop.entry.p1.norm_s") == pytest.approx(3e-4 * 3.0)
+    # 150-step Adam budget is > 1.1 so sigmoid(gs - 2.0) can open from 0.119 up to ~0.30
+    assert S.gate_budget(cfg, 150) > 1.1
